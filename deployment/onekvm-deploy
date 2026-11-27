@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -551,7 +552,27 @@ class Deployment:
                 shutil.copyfile(self.source(identifier, data["packages"][name], CLI_PATH, descriptor), path)
                 path.chmod(0o700)
                 binaries.append(path)
-            run(str(hook), *(str(path) for path in binaries))
+            with self.config_snapshot() as snapshot:
+                run(str(hook), *(str(path) for path in binaries))
+            return snapshot
+
+    @contextlib.contextmanager
+    def config_snapshot(self):
+        config = self.root / "etc/onekvm/config.json"
+        # Core and CLI synchronize writes on this inode. The compatibility
+        # checker takes a second shared lock while it invokes both CLI probes.
+        lock = os.open(config.with_suffix(".lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(lock, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077, "invalid persistent configuration lock")
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise Busy("persistent configuration is being written; retry the deployment") from error
+            current = config.stat()
+            yield (info.st_dev, info.st_ino, current.st_dev, current.st_ino,
+                   manifest.file_digest(config), os.path.lexists(config.with_suffix(".initialized")))
 
     def stop(self):
         save(self.quiesced, b"1\n")
@@ -648,7 +669,7 @@ class Deployment:
             self.health(current)
             return identifier
         self.measure_switch(current, target)
-        self.config_preflight(current_id, identifier)
+        config_snapshot = self.config_preflight(current_id, identifier)
         configured = self.health(current) if not repair else state["configured"] or None
         if repair:
             self.preserve_drift(current)
@@ -659,7 +680,12 @@ class Deployment:
         self.set_state(state)
         try:
             self.stop()
-            self.apply(identifier, current_id, nonce)
+            # Stopping Core can wait for work that also needs the config lock.
+            # Reacquire it after the stop and hold it through the file switch.
+            with self.config_snapshot() if config_snapshot is not None else contextlib.nullcontext() as latest:
+                require(latest == config_snapshot,
+                        "persistent configuration changed after preflight; retry the deployment")
+                self.apply(identifier, current_id, nonce)
             self.start()
             state["configured"] = self.health(target, configured)
         except (Exception, KeyboardInterrupt):

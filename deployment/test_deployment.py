@@ -256,6 +256,29 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(extra.read_text(), "user asset")
         self.assertEqual(len(list(self.worker.directory.glob("override-*/paths.json"))), 1)
 
+    def test_configuration_change_after_preflight_stops_switch(self):
+        path = write(self.root, "etc/onekvm/config.json", '{"users":["first"]}')
+        lock = write(self.root, "etc/onekvm/config.lock", "")
+        lock.chmod(0o600)
+        hook = write(self.root, "usr/libexec/onekvm/check-deployment-config", "#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        stop_core = self.worker.stop
+
+        def concurrent_edit():
+            stop_core()
+            path.write_text('{"users":["latest"]}')
+
+        real_preflight = deploy.Deployment.config_preflight.__get__(self.worker)
+        with patch.object(self.worker, "config_preflight", real_preflight), \
+             patch.object(self.worker, "stop", concurrent_edit), \
+             patch.object(self.worker, "apply", wraps=self.worker.apply) as apply:
+            with self.assertRaisesRegex(mf.Invalid, "configuration changed after preflight"):
+                self.worker.switch(self.new)
+            self.assertEqual([call.args[0] for call in apply.call_args_list], [self.old])
+        self.assertEqual(path.read_text(), '{"users":["latest"]}')
+        self.assertEqual(self.worker.state()["current"], self.old)
+        self.assertFalse(self.worker.pending.exists())
+
     def test_reject_wrong_hash_required_versions_and_protected_paths(self):
         bad = json.loads(json.dumps(self.new_manif))
         bad["packages"]["onekvm-cli"]["sha256"] = "0" * 64
