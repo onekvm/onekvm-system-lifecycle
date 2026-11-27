@@ -152,7 +152,10 @@ ensure_directories \
     /data/pkg-state/opkg/cache \
     /data/rauc \
     "$opkg_root"
-chmod 0700 "$config_root/extensions"
+extensions_mode=$(stat -Lc '%a' "$config_root/extensions")
+if [ "$extensions_mode" != 700 ]; then
+    chmod 00700 "$config_root/extensions"
+fi
 # /var/log and /var/tmp point into volatile storage. Its directories may
 # not exist until tmpfiles runs later in boot; mkdir cannot traverse a
 # dangling directory symlink. Leave their creation to that service then.

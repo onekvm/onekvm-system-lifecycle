@@ -178,6 +178,23 @@ os.execv(shutil.which(name, path=path), [name] + sys.argv[1:])
                 self.assertFalse([r for r in self.records if r[0] == 'grep'])
         self.each_shell(scenario)
 
+    def test_extension_directory_mode(self):
+        def scenario(shell):
+            extensions = self.root / 'storage/onekvm/config/extensions'
+            self.assertFalse(extensions.exists())
+            self.boot(shell)
+            self.assertEqual(extensions.stat().st_mode & 0o7777, 0o700)
+
+            # An inherited setgid bit must also be cleared during repair.
+            extensions.chmod(0o2750)
+            self.boot(shell)
+            repaired = extensions.stat()
+            self.assertEqual(repaired.st_mode & 0o7777, 0o700)
+            self.boot(shell)
+            self.assertFalse([r for r in self.records if r[0] == 'chmod' and str(extensions) in r])
+            self.assertEqual(extensions.stat().st_ctime_ns, repaired.st_ctime_ns)
+        self.each_shell(scenario)
+
     def test_new_build_id_compares_and_refreshes(self):
         def scenario(shell):
             self.package(self.baseline, 'group', 'group/a.ko')
