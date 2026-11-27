@@ -78,7 +78,7 @@ def build_id(image):
 
 
 class Deployment:
-    def __init__(self, root):
+    def __init__(self, root, handoff=False):
         self.root = Path(root)
         self.lower = self.root / "mnt/.rofs"
         self.directory = self.root / STATE_PATH
@@ -92,11 +92,14 @@ class Deployment:
         cmdline = (self.root / "proc/cmdline").read_text().split()
         slots = [arg.removeprefix("rauc.slot=") for arg in cmdline if arg.startswith("rauc.slot=")]
         require(slots in (["A"], ["B"]), "deployment requires a booted NanoKVM A/B slot")
-        require(f"onekvm.build-id={build_id(self.boot)}" in cmdline,
-                "bootloader and immutable image build IDs differ")
-        require((self.root / "proc/sys/kernel/osrelease").read_text().strip() == self.boot["kernel_release"],
-                "running kernel release differs from the base image")
+        if not handoff:
+            require(f"onekvm.build-id={build_id(self.boot)}" in cmdline,
+                    "bootloader and immutable image build IDs differ")
+            require((self.root / "proc/sys/kernel/osrelease").read_text().strip() == self.boot["kernel_release"],
+                    "running kernel release differs from the base image")
         self.slot = slots[0]
+        self.handoff = self.directory / f"handoff-{self.slot}.json"
+        self.other_handoff = self.directory / f"handoff-{'B' if self.slot == 'A' else 'A'}.json"
         self.db = self.root / "data/pkg-state/slots" / self.slot / "opkg"
         self.root_db = manifest.image_database(self.lower)
         self.boot["slot"] = self.slot
@@ -110,16 +113,23 @@ class Deployment:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise Invalid("another deployment, RAUC or extension operation is running") from exc
-            with contextlib.ExitStack() as held:
-                if opkg:
-                    # opkg uses a POSIX record lock on this inode.
-                    path = self.root / "run/opkg.lock"
-                    stream = held.enter_context(path.open("a"))
-                    try:
-                        fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError as exc:
-                        raise Invalid("opkg is running") from exc
+            with self.opkg_lock() if opkg else contextlib.nullcontext():
                 yield
+
+    @contextlib.contextmanager
+    def opkg_lock(self):
+        # opkg uses a POSIX record lock on this inode.
+        path = self.root / "run/opkg.lock"
+        with path.open("a") as stream:
+            try:
+                fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise Invalid("opkg is running") from exc
+            try:
+                require(os.path.samestat(os.fstat(stream.fileno()), path.stat()), "opkg lock changed; retry")
+            except FileNotFoundError as exc:
+                raise Invalid("opkg lock changed; retry") from exc
+            yield
 
     def initialize_storage(self):
         self.generations.mkdir(parents=True, exist_ok=True)
@@ -220,7 +230,7 @@ class Deployment:
         proposed, _ = manifest.compose(self.lower, [], set(self.components()) - manifest.APPLICATIONS)
         return self.store(proposed, self.directory)
 
-    def checked_boot(self):
+    def checked_boot(self, opkg_link=True):
         if self.root == Path("/"):
             mounts = (self.root / "proc/self/mountinfo").read_text().splitlines()
             mounted = {entry.split()[4] for entry in mounts}
@@ -229,18 +239,22 @@ class Deployment:
         require((self.db / ".baseline-build-id").read_text().strip() == build_id(self.boot)
                 and (self.db / ".baseline-kernel-magic").read_text().strip() == self.boot["kernel_magic"],
                 "slot opkg baseline does not match the booted image")
-        require((self.root / "var/lib/opkg").resolve() == self.db.resolve(),
-                "opkg database does not belong to the booted slot")
+        if opkg_link:
+            require((self.root / "var/lib/opkg").resolve() == self.db.resolve(),
+                    "opkg database does not belong to the booted slot")
 
     def check_primary(self):
         rauc = self.root / "etc/rauc/system.conf"
-        require("pre-install=/usr/libexec/onekvm/deployment-rauc-pre-install" in rauc.read_text()
-                and os.access(self.root / "usr/libexec/onekvm/deployment-rauc-pre-install", os.X_OK),
+        require("pre-install=/etc/rauc/deployment-rauc-pre-install" in rauc.read_text()
+                and os.access(self.root / "etc/rauc/deployment-rauc-pre-install", os.X_OK),
                 "install the NanoKVM deployment RAUC guard before adopting or switching")
         require(not (self.root / "mnt/storage/onekvm/.image-refresh-pending").exists(),
                 "complete the pending image overlay refresh before deploying applications")
-        require(run("/usr/libexec/onekvm/nanokvm-bootchooser", "get-primary").stdout.strip() == self.slot,
+        require(run("/etc/rauc/nanokvm-bootchooser", "get-primary").stdout.strip() == self.slot,
                 "RAUC scheduled another slot; reboot or restore the current primary before deploying")
+        self.check_rauc_idle()
+
+    def check_rauc_idle(self):
         result = run("systemctl", "is-active", "--quiet", "rauc.service", check=False)
         if result.returncode == 0:
             operation = run("busctl", "--auto-start=no", "get-property", "de.pengutronix.rauc",
@@ -377,17 +391,147 @@ class Deployment:
                 stanza = metadata[name]["control"].strip() + "\nStatus: install ok installed"
                 status[name] = (manifest.control(stanza), stanza)
                 file_list = ("\n".join(sorted(package["files"])) + "\n").encode()
-            for suffix in manifest.METADATA | {"list"}:
-                path = self.db / "info" / f"{name}.{suffix}"
-                payload = file_list if suffix == "list" else metadata[name].get(suffix, "").encode()
-                if payload:
-                    if not path.exists() or path.read_bytes() != payload:
-                        save(path, payload, 0o755 if suffix in {"preinst", "postinst", "prerm", "postrm"} else 0o644)
-                else:
-                    path.unlink(missing_ok=True)
-        save(self.db / "status", ("\n\n".join(stanza for _, stanza in status.values()) + "\n\n").encode(),
-             0o644)
+            self.write_package_info(self.db, name, file_list, metadata[name])
+        self.write_package_status(self.db, status)
         run("sync", "-f", str(self.root / "usr"), str(self.db))
+
+    @staticmethod
+    def write_package_info(db, name, file_list, metadata):
+        for suffix in manifest.METADATA | {"list"}:
+            path = db / "info" / f"{name}.{suffix}"
+            payload = file_list if suffix == "list" else metadata.get(suffix, "").encode()
+            if payload:
+                if not path.exists() or path.read_bytes() != payload:
+                    save(path, payload, 0o755 if suffix in {"preinst", "postinst", "prerm", "postrm"} else 0o644)
+            else:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def write_package_status(db, status):
+        payload = ("\n\n".join(stanza for _, stanza in status.values()) + "\n\n").encode()
+        if (db / "status").read_bytes() != payload:
+            save(db / "status", payload, 0o644)
+
+    def slot_database(self, slot):
+        return self.root / "data/pkg-state/slots" / slot / "opkg"
+
+    @staticmethod
+    def application_packages(status):
+        return {name for name in status if name in manifest.APPLICATIONS or name.startswith("onekvm-l10n-")}
+
+    @staticmethod
+    def package_files(db, packages):
+        return {path for name in packages if (db / "info" / (name + ".list")).is_file()
+                for path in manifest.package_paths(db, name) if manifest.managed_path(path)}
+
+    def reset_application_records(self, db, image_db):
+        status = manifest.database(db / "status")
+        baseline = manifest.database(image_db / "status")
+        for name in sorted(self.application_packages(status.keys() | baseline.keys())):
+            path = image_db / "info" / (name + ".list")
+            if name in baseline:
+                status[name] = baseline[name]
+                file_list = path.read_bytes()
+                metadata = manifest.info_metadata(image_db, name)
+            else:
+                del status[name]
+                file_list, metadata = b"", {}
+            self.write_package_info(db, name, file_list, metadata)
+        self.write_package_status(db, status)
+
+    def handoff_plan(self, target_db):
+        state = self.state() or {}
+        transaction = state.get("pending", {})
+        generations = {state.get("base"), state.get("current"), state.get("previous"), transaction.get("to")}
+        paths = {path for identifier in generations if identifier for path in selection(self.load(identifier)[0])
+                 if manifest.managed_path(path)}
+        claimed = set()
+        for db in {self.db, target_db, self.root_db}:
+            if (db / "status").is_file():
+                names = manifest.database(db / "status")
+                applications = self.application_packages(names)
+                paths |= self.package_files(db, applications)
+                claimed |= self.package_files(db, names.keys() - applications)
+        paths -= claimed
+        # Image package lists include directories. Removing those could affect
+        # extensions or hide unrelated files below them.
+        def directory(path):
+            return path.is_dir() and not path.is_symlink()
+
+        paths = sorted(path for path in paths if not directory(self.lower / path[1:])
+                       and not directory(self.root / path[1:]))
+        return {"boot": self.boot, "paths": paths, "nonce": transaction.get("nonce", os.urandom(8).hex())}
+
+    def restore_handoff_source(self, plan):
+        for path in plan["paths"]:
+            source = self.lower / path[1:]
+            self.write_path(path, manifest.object_at(source), source, plan["nonce"])
+        self.reset_application_records(self.db, self.root_db)
+        run("sync", "-f", str(self.root / "usr"), str(self.db))
+
+    def retire_deployment_state(self):
+        self.state_path.unlink(missing_ok=True)
+        self.pending.unlink(missing_ok=True)
+        self.guard.unlink(missing_ok=True)
+        sync_dir(self.directory)
+
+    def recover_handoff(self):
+        plan = read_json(self.handoff)
+        if plan["boot"] == self.boot:
+            self.restore_handoff_source(plan)
+        self.retire_deployment_state()
+        self.handoff.unlink()
+        sync_dir(self.directory)
+
+    def handoff_to(self, slot, target, expected_build):
+        self.checked_boot(opkg_link=False)
+        target_db = self.slot_database(slot)
+        plan = read_json(self.handoff) if self.handoff.exists() else None
+        if plan and plan["boot"] != self.boot:
+            # The previous handoff already booted another image. Its initramfs
+            # retired image-owned overrides before this userspace started.
+            self.recover_handoff()
+            plan = None
+            if not self.guard.exists():
+                return
+        if slot == self.slot:
+            if plan:
+                # RAUC can select the running slot while it marks a previous
+                # primary bad for reinstallation. Retain the plan so the next
+                # activation can retire source-only paths again.
+                self.restore_handoff_source(plan)
+                self.retire_deployment_state()
+            return
+
+        target_boot = manifest.identity(target)
+        require(build_id(target_boot) == expected_build, "target slot and FIT build IDs differ")
+        target_image_db = manifest.image_database(target)
+        if plan is None:
+            plan = self.handoff_plan(target_db)
+            save(self.handoff, manifest.encoded(plan))
+
+        self.restore_handoff_source(plan)
+        if target_boot != {key: value for key, value in self.boot.items() if key != "slot"}:
+            # r50 and later refresh files owned by the selected image before
+            # mounting the upper. Also retire source-only files, which that
+            # image cannot recognize from its package lists.
+            owned = self.package_files(target_image_db, manifest.database(target_image_db / "status"))
+            for path in plan["paths"]:
+                if path not in owned:
+                    source = target / path[1:]
+                    self.write_path(path, manifest.object_at(source), source, plan["nonce"])
+
+        if ((target_db / ".baseline-build-id").is_file()
+                and (target_db / ".baseline-kernel-magic").is_file()
+                and (target_db / ".baseline-build-id").read_text().strip() == expected_build
+                and (target_db / ".baseline-kernel-magic").read_text().strip() == target_boot["kernel_magic"]):
+            self.reset_application_records(target_db, target_image_db)
+            run("sync", "-f", str(target_db))
+        run("sync", "-f", str(self.root / "usr"))
+        # Once the source is safe to recover and the target is safe to boot,
+        # retire the old deployment. Keep the journal until boot for the
+        # window before the bootchooser publishes uEnv.txt.
+        self.retire_deployment_state()
 
     def config_preflight(self, before, after):
         # This hook may be installed by the configuration compatibility layer.
@@ -530,10 +674,7 @@ class Deployment:
         self.trial.unlink(missing_ok=True)
         sync_dir(self.directory)
         if detach:
-            self.state_path.unlink()
-            sync_dir(self.directory)
-            self.guard.unlink(missing_ok=True)
-            sync_dir(self.directory)
+            self.retire_deployment_state()
         return identifier
 
     def preserve_drift(self, data):
@@ -625,6 +766,10 @@ def arguments():
         commands.add_parser(name)
     commands.add_parser("audit").add_argument("path", nargs="*")
     commands.add_parser("recover").add_argument("--boot", action="store_true")
+    handoff = commands.add_parser("rauc-handoff")
+    handoff.add_argument("slot", choices=("A", "B"))
+    handoff.add_argument("build")
+    handoff.add_argument("device", type=Path)
     return parser.parse_args()
 
 
@@ -642,11 +787,38 @@ def main():
                    "--property=OnFailure=onekvm-deployment-recover.service",
                    "--property=RuntimeMaxSec=300", str(Path(__file__).resolve()), "--worker", *sys.argv[1:]]
         os.execvp(command[0], command)
-    deployment = Deployment("/")
+    boot_handoff = (options.action == "recover" and options.boot
+                    and any((Path("/") / STATE_PATH).glob("handoff-[AB].json")))
+    deployment = Deployment("/", handoff=options.action == "rauc-handoff" or boot_handoff)
+    if options.action == "rauc-handoff":
+        # The bootchooser retains the manager and opkg locks through its uEnv commit.
+        with tempfile.TemporaryDirectory(dir="/run/onekvm") as target:
+            if options.slot != deployment.slot:
+                run("mount", "-t", "squashfs", "-o", "ro", str(options.device), target)
+                try:
+                    deployment.handoff_to(options.slot, Path(target), options.build)
+                finally:
+                    run("umount", target)
+            else:
+                deployment.handoff_to(options.slot, None, options.build)
+        return
     with deployment.lock(opkg=options.action != "recover" or not options.boot):
         command = options.action
+        if command == "recover" and options.boot and deployment.other_handoff.exists():
+            deployment.other_handoff.unlink()
+            sync_dir(deployment.directory)
+        if deployment.handoff.exists():
+            if command == "status":
+                print(json.dumps({"boot": deployment.boot, "handoff": read_json(deployment.handoff)}, indent=2))
+                return
+            if command == "recover" and options.boot:
+                deployment.recover_handoff()
+                return
+            deployment.check_primary()
+            deployment.recover_handoff()
         state = deployment.state()
         if state and state.get("pending") and command not in {"status", "audit", "recover"}:
+            deployment.check_rauc_idle()
             deployment.recover(state)
         if command == "prepare":
             deployment.checked_boot()
@@ -684,6 +856,8 @@ def main():
         elif command == "audit":
             deployment.audit(options.path)
         elif command == "recover" and state:
+            if not options.boot:
+                deployment.check_rauc_idle()
             deployment.recover(state, boot=options.boot)
 
 

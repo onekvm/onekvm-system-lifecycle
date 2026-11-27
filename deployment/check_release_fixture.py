@@ -13,13 +13,13 @@ from unittest.mock import patch
 from test_deployment import PowerLost, deploy, mf, write
 
 
-def check_fixture(root, lower, old_manifest, new_manifest, packages):
+def check_fixture(root, lower, old_manifest, new_manifest, packages, slot="B"):
     info = mf.identity(lower)
     rootfs = root / "mnt/.rofs"
     rootfs.symlink_to(lower)
-    write(root, "proc/cmdline", f"rauc.slot=B onekvm.build-id={info['build_id']}\n")
+    write(root, "proc/cmdline", f"rauc.slot={slot} onekvm.build-id={info['build_id']}\n")
     write(root, "proc/sys/kernel/osrelease", info["kernel_release"] + "\n")
-    db = root / "data/pkg-state/slots/B/opkg"
+    db = root / f"data/pkg-state/slots/{slot}/opkg"
     shutil.copytree(mf.image_database(lower), db, dirs_exist_ok=True)
     write(db, ".baseline-build-id", info["build_id"] + "\n")
     write(db, ".baseline-kernel-magic", info["kernel_magic"] + "\n")

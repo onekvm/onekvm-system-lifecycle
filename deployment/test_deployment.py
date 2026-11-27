@@ -276,6 +276,73 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse(self.worker.guard.exists())
         self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
 
+    def test_handoff_without_core_restores_both_slot_databases(self):
+        self.worker.switch(self.new)
+        other = self.worker.slot_database("B")
+        shutil.copytree(self.status, other)
+        plugin = "Package: third-party\nVersion: 3\nArchitecture: all\nStatus: install user installed\n\n"
+        write(other, "status", (other / "status").read_text() + plugin)
+        write(other, "info/third-party.list", "/usr/bin/plugin\n")
+        write(self.root, "usr/bin/plugin", "third-party")
+        config = write(self.storage, "onekvm/config/config.json", '{"users":[],"keys":[]}')
+        with patch.object(self.worker, "health", side_effect=AssertionError("Core unavailable")), \
+             patch.object(self.worker, "config_preflight", side_effect=AssertionError("no checker")):
+            self.worker.handoff_to("B", self.lower, "one")
+            self.worker.handoff_to("B", self.lower, "one")
+        self.assertIsNone(self.worker.state())
+        self.assertFalse(self.worker.guard.exists())
+        self.assertFalse((self.root / "usr/libexec/onekvm/new-helper").exists())
+        for db in (self.status, other):
+            self.assertEqual(mf.database(db / "status")["onekvm-core"][0]["Version"], "1")
+        self.assertIn(plugin, (other / "status").read_text())
+        self.assertEqual((self.root / "usr/bin/plugin").read_text(), "third-party")
+        self.assertEqual(config.read_text(), '{"users":[],"keys":[]}')
+
+    def test_power_cut_in_cross_image_handoff_restores_source_before_retry(self):
+        source_only = "usr/bin/source-only"
+        write(self.lower, source_only, "source only")
+        write(self.root, source_only, "source only")
+        listing = self.database / "info/onekvm-core.list"
+        write(self.database, "info/onekvm-core.list", listing.read_text() + f"/{source_only}\n")
+        target = self.root / "other"
+        shutil.copytree(self.lower, target)
+        (target / source_only).unlink()
+        write(target, "usr/share/onekvm/build-id", "two")
+        target_list = mf.image_database(target) / "info/onekvm-core.list"
+        target_list.write_text(target_list.read_text().replace(f"/{source_only}\n", ""))
+        apply = self.worker.write_path
+
+        def interrupt(path, descriptor, source, nonce):
+            apply(path, descriptor, source, nonce)
+            if path == "/" + source_only and descriptor is None:
+                raise PowerLost()
+
+        with patch.object(self.worker, "write_path", side_effect=interrupt), self.assertRaises(PowerLost):
+            self.worker.handoff_to("B", target, "two")
+        self.assertTrue(self.worker.handoff.exists())
+        self.assertFalse((self.root / source_only).exists())
+        self.worker.recover_handoff()
+        self.assertFalse(self.worker.handoff.exists())
+        self.assertEqual((self.root / source_only).read_text(), "source only")
+        self.worker.handoff_to("B", target, "two")
+        self.worker.handoff_to("A", None, "one")
+        self.assertTrue(self.worker.handoff.exists())
+        self.assertEqual((self.root / source_only).read_text(), "source only")
+        self.worker.handoff_to("B", target, "two")
+        self.assertFalse((self.root / source_only).exists())
+
+    def test_interrupted_application_trial_can_handoff_without_restarting_core(self):
+        self.worker.fail = "power"
+        with self.assertRaises(PowerLost):
+            self.worker.switch(self.new)
+        trial = self.worker.state()["pending"]
+        temporary = write(self.root, f"usr/bin/.onekvm-server.onekvm-{trial['nonce']}", "partial")
+        with patch.object(self.worker, "start", side_effect=AssertionError("Core unavailable")):
+            self.worker.handoff_to("B", self.lower, "one")
+        self.assertFalse(self.worker.pending.exists())
+        self.assertFalse(temporary.exists())
+        self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
+
 
 if __name__ == "__main__":
     unittest.main()

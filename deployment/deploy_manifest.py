@@ -247,11 +247,15 @@ def record(fields, source, checksum, **extra):
             "source": source, "sha256": checksum, **extra}
 
 
+def info_metadata(db, name):
+    return {key: path.read_text() for key in METADATA
+            if (path := db / "info" / f"{name}.{key}").is_file()}
+
+
 def base_record(root, base, name, with_files):
     fields, stanza = base[name]
     db = image_database(root)
-    metadata = {key: path.read_text() for key in METADATA
-                if (path := db / "info" / f"{name}.{key}").is_file()}
+    metadata = info_metadata(db, name)
     paths = {}
     for relative in sorted(package_paths(db, name)):
         if with_files or managed_path(relative):

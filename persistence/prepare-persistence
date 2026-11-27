@@ -355,9 +355,10 @@ fi
 ln -sfn "$opkg_root" /run/onekvm/opkg
 printf '%s\n' "$slot" >/run/onekvm/slot
 
-# The normal boot path only checks one marker. Replay a power-interrupted
-# application transaction before the network preparation CLI or Core starts.
-if [ -f "$storage_root/deployment/pending" ]; then
+# Replay interrupted application changes before the network CLI or Core starts.
+if [ "$slot" != dev ] && { [ -f "$storage_root/deployment/handoff-A.json" ] ||
+                          [ -f "$storage_root/deployment/handoff-B.json" ] ||
+                          [ -f "$storage_root/deployment/pending" ]; }; then
     progress application-deployment
     /usr/bin/onekvm-deploy recover --boot
 fi
