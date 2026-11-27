@@ -23,6 +23,10 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 
 OpenEmbedded 配方仍保留在 `meta-onekvm` layer。
 
+## NanoKVM 系统应用部署
+
+系统应用组合的生成、采用、更新和回滚见[部署命令](deployment/README.md)。
+
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。

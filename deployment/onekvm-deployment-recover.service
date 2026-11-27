@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover interrupted OneKVM application deployment
+After=onekvm-persistence.service
+Requires=onekvm-persistence.service
+ConditionPathExists=/mnt/storage/onekvm/deployment/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/onekvm-deploy recover
+TimeoutStartSec=160
