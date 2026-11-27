@@ -891,6 +891,15 @@ if __name__ == "__main__":
     try:
         os.umask(0o077)
         signal.signal(signal.SIGTERM, signal.getsignal(signal.SIGINT))
+        if "--inside-userdata-write-window" in sys.argv:
+            sys.argv.remove("--inside-userdata-write-window")
+        else:
+            options = arguments()
+            manager = "/usr/bin/onekvm-extension-host"
+            if (options.action != "manifest" and os.geteuid() == 0
+                    and Path("/usr/share/onekvm/userdata-write-protocol").exists()):
+                os.execv(manager, [manager, "storage-with-write", sys.executable, __file__,
+                                   "--inside-userdata-write-window", *sys.argv[1:]])
         main()
     except (Invalid, OSError, KeyError, ValueError, KeyboardInterrupt, subprocess.SubprocessError,
             manifest.tarfile.TarError) as error:
