@@ -569,7 +569,7 @@ class Deployment:
             try:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise Busy("persistent configuration is being written; retry the deployment") from error
+                raise Invalid("persistent configuration is being written; retry the deployment") from error
             current = config.stat()
             yield (info.st_dev, info.st_ino, current.st_dev, current.st_ino,
                    manifest.file_digest(config), os.path.lexists(config.with_suffix(".initialized")))

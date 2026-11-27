@@ -1,6 +1,7 @@
 """File-root tests for the deployment state machine and archive validation."""
 
 from importlib.machinery import SourceFileLoader
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -255,6 +256,24 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((self.root / "usr/share/onekvm/web/index.html").read_text(), "onekvm-ui old")
         self.assertEqual(extra.read_text(), "user asset")
         self.assertEqual(len(list(self.worker.directory.glob("override-*/paths.json"))), 1)
+
+    def test_config_writer_blocks_switch_until_retry(self):
+        config = write(self.root, "etc/onekvm/config.json", '{"users":["current"]}')
+        lock = write(self.root, "etc/onekvm/config.lock", "")
+        lock.chmod(0o600)
+        hook = write(self.root, "usr/libexec/onekvm/check-deployment-config", "#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        real_preflight = deploy.Deployment.config_preflight.__get__(self.worker)
+        with patch.object(self.worker, "config_preflight", real_preflight):
+            with lock.open("r+") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(mf.Invalid, "being written; retry"):
+                    self.worker.switch(self.new)
+                self.assertEqual(self.worker.stop_count, 0)
+                self.assertFalse(self.worker.pending.exists())
+                self.assertEqual(self.worker.state()["current"], self.old)
+            self.assertEqual(self.worker.switch(self.new), self.new)
+        self.assertEqual(config.read_text(), '{"users":["current"]}')
 
     def test_configuration_change_after_preflight_stops_switch(self):
         path = write(self.root, "etc/onekvm/config.json", '{"users":["first"]}')
