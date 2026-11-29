@@ -1,0 +1,281 @@
+"""File-root tests for the deployment state machine and archive validation."""
+
+from importlib.machinery import SourceFileLoader
+import io
+import json
+from pathlib import Path
+import shutil
+from subprocess import CompletedProcess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import deploy_manifest as mf
+
+
+deploy = SourceFileLoader("onekvm_deploy", str(Path(__file__).with_name("onekvm-deploy"))).load_module()
+APPLICATION_FILES = {
+    "onekvm-core": "/usr/bin/onekvm-server",
+    "onekvm-cli": deploy.CLI_PATH,
+    "onekvm-ui": "/usr/share/onekvm/web/index.html",
+    "onekvm-l10n-en": "/usr/share/onekvm/l10n/en/messages.json",
+    "onekvm-machine-nanokvm": "/usr/share/onekvm/machine.json",
+    "onekvm-video-soph-mmf": "/usr/lib/onekvm-video.so",
+    "libtest": "/usr/lib/libtest.so",
+}
+
+
+def write(root, path, content):
+    target = root / path.lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    return target
+
+
+def tar(entries):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, data in entries.items():
+            item = tarfile.TarInfo(name)
+            item.size = len(data)
+            item.mode = 0o644
+            archive.addfile(item, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def ipk(directory, name, version, contents, depends="", architecture="all"):
+    fields = f"Package: {name}\nVersion: {version}\nArchitecture: {architecture}\n"
+    if depends:
+        fields += f"Depends: {depends}\n"
+    archives = {"control.tar.gz": tar({"./control": fields.encode()}),
+                "data.tar.gz": tar({f".{key}": value.encode() for key, value in contents.items()})}
+    file = directory / f"{name}_{version}_{architecture}.ipk"
+    with file.open("wb") as output:
+        output.write(b"!<arch>\n")
+        for key, data in archives.items():
+            output.write(f"{key:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode())
+            output.write(data)
+            if len(data) % 2:
+                output.write(b"\n")
+    return file
+
+
+class PowerLost(BaseException):
+    pass
+
+
+class Worker(deploy.Deployment):
+    fail = ""
+    configured = True
+    stop_count = 0
+
+    def check_primary(self):
+        if self.fail == "slot":
+            raise mf.Invalid("RAUC scheduled another slot")
+
+    def config_preflight(self, before, after):
+        if self.fail == "config":
+            raise mf.Invalid("incompatible configuration")
+
+    def stop(self):
+        self.stop_count += 1
+        super().stop()
+
+    def apply(self, identifier, counterpart, nonce):
+        super().apply(identifier, counterpart, nonce)
+        if self.fail == "power":
+            self.fail = ""
+            raise PowerLost()
+
+    def health(self, data, configured=None):
+        reply = super().health(data, configured)
+        if reply != self.configured:
+            raise mf.Invalid("fixture configuration differs")
+        return reply
+
+
+class DeploymentTests(unittest.TestCase):
+    def setUp(self):
+        local = tempfile.TemporaryDirectory()
+        self.addCleanup(local.cleanup)
+        self.root = Path(local.name)
+        self.lower = self.root / "mnt/.rofs"
+        self.storage = self.root / "mnt/storage"
+        self.inputs = self.root / "inputs"
+        self.inputs.mkdir()
+        (self.root / "run/onekvm").mkdir(parents=True)
+        self.status = self.root / "data/pkg-state/slots/A/opkg"
+        self.kernel_magic = "sha256:" + "f" * 64
+        for path, contents in {
+            "proc/cmdline": "root=/dev/mmcblk0p2 rauc.slot=A onekvm.build-id=one",
+            "proc/sys/kernel/osrelease": "6.18.57",
+            "mnt/.rofs/usr/share/onekvm/build-id": "one",
+            "mnt/.rofs/usr/share/onekvm/machine": "nanokvm",
+            "mnt/.rofs/usr/share/onekvm/kernel-magic": self.kernel_magic,
+            "mnt/.rofs/usr/lib/modules/6.18.57/onekvm-build-id": "one",
+            "mnt/storage/onekvm/config/config.json": '{"users":["latest-admin"],"keys":["current"]}',
+            "data/onekvm/apps/example/file": "plugin data",
+        }.items():
+            write(self.root, path, contents + "\n")
+        stanzas = []
+        self.database = mf.image_database(self.lower)
+        for name, path in APPLICATION_FILES.items():
+            write(self.lower, path, f"{name} old")
+            stanza = f"Package: {name}\nVersion: 1\nArchitecture: all\n"
+            if name == "onekvm-core":
+                stanza += "Depends: onekvm-cli (= 1), libtest (>= 1)\n"
+            stanzas.append(stanza + "Status: install ok installed")
+            write(self.database, f"info/{name}.list", path + "\n")
+            write(self.database, f"info/{name}.control", stanza)
+        write(self.database, "status", "\n\n".join(stanzas) + "\n\n")
+        shutil.copytree(self.lower / "usr", self.root / "usr")
+        shutil.copytree(self.database, self.status)
+        write(self.status, ".baseline-build-id", "one")
+        write(self.status, ".baseline-kernel-magic", self.kernel_magic)
+        (self.root / "var/lib").mkdir(parents=True)
+        (self.root / "var/lib/opkg").symlink_to(self.status)
+        write(self.root, "/proc/123/exe", "onekvm-core old")
+        self.worker = Worker(self.root)
+        self.service = "active"
+        self.addCleanup(patch.stopall)
+        patch.object(deploy, "run", self.command).start()
+        self.old = self.worker.base()
+        self.new_manif, _ = mf.compose(self.lower, [
+            ipk(self.inputs, "onekvm-core", "2.debug1",
+                {APPLICATION_FILES["onekvm-core"]: "new core",
+                 "/usr/libexec/onekvm/new-helper": "new helper"},
+                "onekvm-cli (= 2.debug1), libtest (>= 1)"),
+            ipk(self.inputs, "onekvm-cli", "2.debug1", {deploy.CLI_PATH: "new cli"}),
+        ])
+        self.new = self.worker.store(self.new_manif, self.inputs)
+        self.worker.adopt(self.old)
+
+    def command(self, *argv, **kwargs):
+        output = ""
+        error = ""
+        code = 0
+        if argv[:2] == ("systemctl", "stop"):
+            self.service = "inactive"
+        elif argv[:2] == ("systemctl", "start"):
+            self.service = "active"
+            source = self.root / APPLICATION_FILES["onekvm-core"][1:]
+            write(self.root, "/proc/123/exe", source.read_text())
+        elif argv[:2] == ("systemctl", "restart"):
+            cli = (self.root / deploy.CLI_PATH[1:]).read_text()
+            if self.worker.fail == "network" and cli == "new cli":
+                raise mf.Invalid("network preparation failed")
+            current = json.loads((self.storage / "onekvm/config/config.json").read_text())
+            write(self.root, "/run/onekvm/ssh/authorized_keys", "\n".join(current["keys"]))
+        elif argv[:2] == ("systemctl", "show"):
+            output = "123\n" if "MainPID" in argv else "0.0.0.0:80 (Stream)\n"
+        elif argv[:2] == ("systemctl", "is-active") and argv[-1] == deploy.CORE:
+            if self.service != "active":
+                raise mf.Invalid("Core inactive")
+        elif argv[0] == "curl":
+            binary = (self.root / "/proc/123/exe".lstrip("/")).read_text()
+            if self.worker.fail == "failsafe" and binary == "new core":
+                # This Core has an active systemd unit and a PID, but its
+                # management listener responds like the real failsafe Core.
+                output = '{"mode":"configuration_failsafe"}\n503'
+            else:
+                output = '{"configured":true,"authenticated":false}\n200'
+        return CompletedProcess(argv, code, output, error)
+
+    def test_activate_status_rollback_and_preserve_authorization(self):
+        self.worker.switch(self.new)
+        self.assertEqual(self.worker.state()["previous"], self.old)
+        self.assertEqual(mf.database(self.status / "status")["onekvm-cli"][0]["Version"], "2.debug1")
+        write(self.storage, "onekvm/config/config.json", '{"users":["later"],"keys":["replacement"]}')
+        self.worker.switch(self.old, rollback=True)
+        self.assertEqual(self.worker.state()["current"], self.old)
+        self.assertEqual(self.worker.state()["previous"], self.new)
+        self.assertEqual(self.worker.state()["last_switch"], "rollback")
+        self.assertFalse((self.root / "usr/libexec/onekvm/new-helper").exists())
+        self.assertEqual((self.root / "run/onekvm/ssh/authorized_keys").read_text(), "replacement")
+        self.assertEqual((self.root / "data/onekvm/apps/example/file").read_text(), "plugin data\n")
+        stops = self.worker.stop_count
+        self.worker.switch(self.old)
+        self.assertEqual(stops, self.worker.stop_count)
+
+    def test_boot_recovery_restores_old_from_durable_intent(self):
+        self.worker.fail = "power"
+        with self.assertRaises(PowerLost):
+            self.worker.switch(self.new)
+        self.assertTrue(self.worker.pending.exists())
+        self.assertEqual(self.worker.state()["pending"]["from"], self.old)
+        database = mf.database(self.status / "status")
+        self.assertEqual(database["onekvm-core"][0]["Version"], "2.debug1")
+        self.worker.recover(self.worker.state(), boot=True)
+        self.assertFalse(self.worker.pending.exists())
+        self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
+        self.assertEqual(mf.database(self.status / "status")["onekvm-cli"][0]["Version"], "1")
+        self.command("systemctl", "start", deploy.CORE)
+        self.assertEqual(self.worker.switch(self.new), self.new)
+
+    def test_failsafe_and_network_failure_roll_back(self):
+        for failure, message in (("failsafe", "503"), ("network", "network preparation failed")):
+            with self.subTest(failure=failure):
+                self.worker.fail = failure
+                with self.assertRaisesRegex(mf.Invalid, message):
+                    self.worker.switch(self.new)
+                self.assertEqual(self.worker.state()["current"], self.old)
+                self.assertNotIn("pending", self.worker.state())
+                self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
+                self.assertEqual(self.service, "active")
+
+    def test_preflight_storage_dependency_config_slot_and_concurrency(self):
+        with patch.object(self.worker, "capacity", side_effect=mf.Invalid("insufficient storage")):
+            with self.assertRaisesRegex(mf.Invalid, "insufficient storage"):
+                self.worker.switch(self.new)
+        for failure, message in (("config", "incompatible configuration"), ("slot", "RAUC scheduled")):
+            self.worker.fail = failure
+            with self.assertRaisesRegex(mf.Invalid, message):
+                self.worker.switch(self.new)
+        self.worker.fail = ""
+        write(self.root, "usr/lib/libtest.so", "unexpected dependency override")
+        with self.assertRaisesRegex(mf.Invalid, "immutable dependency"):
+            self.worker.switch(self.new)
+        with self.worker.lock():
+            with self.assertRaisesRegex(mf.Invalid, "another deployment"):
+                with self.worker.lock():
+                    self.fail("second lock acquired")
+        self.assertEqual(self.worker.stop_count, 0)
+
+    def test_audit_and_repair_preserve_unknown_content(self):
+        write(self.root, "usr/share/onekvm/web/index.html", "manual edit")
+        extra = write(self.root, "usr/share/onekvm/web/private.html", "user asset")
+        buffer = io.StringIO()
+        with patch("sys.stdout", buffer):
+            self.worker.audit([])
+        report = {row["path"]: row for row in map(json.loads, buffer.getvalue().splitlines())}
+        self.assertEqual(report[APPLICATION_FILES["onekvm-ui"]]["source"], "unknown-override")
+        self.assertEqual(report["/usr/share/onekvm/web/private.html"]["source"], "unknown-override")
+        self.worker.switch(None, repair=True)
+        self.assertEqual((self.root / "usr/share/onekvm/web/index.html").read_text(), "onekvm-ui old")
+        self.assertEqual(extra.read_text(), "user asset")
+        self.assertEqual(len(list(self.worker.directory.glob("override-*/paths.json"))), 1)
+
+    def test_reject_wrong_hash_required_versions_and_protected_paths(self):
+        bad = json.loads(json.dumps(self.new_manif))
+        bad["packages"]["onekvm-cli"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(mf.Invalid, "SHA-256 mismatch"):
+            self.worker.store(bad, self.inputs)
+        lone = ipk(self.inputs, "onekvm-core", "2", {APPLICATION_FILES["onekvm-core"]: "body"})
+        with self.assertRaisesRegex(mf.Invalid, "same package version"):
+            mf.compose(self.lower, [lone])
+        protected = ipk(self.inputs, "onekvm-core", "1", {"/etc/onekvm/config.json": "bad"})
+        with self.assertRaisesRegex(mf.Invalid, "outside the application"):
+            mf.compose(self.lower, [protected])
+        self.assertEqual(self.worker.state()["current"], self.old)
+
+    def test_detach_restores_base_and_releases_guard(self):
+        self.worker.switch(self.new)
+        self.worker.switch(self.old, detach=True)
+        self.assertIsNone(self.worker.state())
+        self.assertFalse(self.worker.guard.exists())
+        self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""Prepare and switch the system application set on one NanoKVM image."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# In the package the module lives under libexec. In the source checkout it is
+# next to this executable.
+sys.path.append("/usr/libexec/onekvm/deployment")
+import deploy_manifest as manifest
+from deploy_manifest import Invalid
+
+
+STATE_PATH = "mnt/storage/onekvm/deployment"
+UNIT = "onekvm-app-deployment"
+RESERVE = 16 * 1024 * 1024
+SYSTEM_NETWORK = "onekvm-network-config-prepare.service"
+CORE = "onekvm.service"
+CLI_PATH = "/usr/bin/onekvm-cli"
+MANAGED_TREES = ("/usr/share/onekvm/web", "/usr/share/onekvm/l10n")
+
+
+def require(condition, message):
+    if not condition:
+        raise Invalid(message)
+
+
+def run(*command, timeout=35, check=True):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode:
+        raise Invalid(f"{' '.join(command)} failed: {result.stderr.strip() or result.returncode}")
+    return result
+
+
+def sync_dir(path):
+    with contextlib.ExitStack() as stack:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        os.fsync(fd)
+
+
+def save(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".write-", delete=False) as target:
+        temporary = Path(target.name)
+        try:
+            target.write(data)
+            target.flush()
+            os.fchmod(target.fileno(), mode)
+            os.fsync(target.fileno())
+            temporary.replace(path)
+            sync_dir(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def selection(manifest_data):
+    return {path: (name, descriptor) for name in manifest_data["applications"]
+            for path, descriptor in manifest_data["packages"][name]["files"].items()}
+
+
+def build_id(image):
+    return image["build_id"]
+
+
+class Deployment:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.lower = self.root / "mnt/.rofs"
+        self.directory = self.root / STATE_PATH
+        self.generations = self.directory / "generations"
+        self.state_path = self.directory / "state.json"
+        self.guard = self.directory / "guard"
+        self.pending = self.directory / "pending"
+        self.quiesced = self.root / "run/onekvm/deployment-quiesce"
+        self.trial = self.root / "run/onekvm/deployment-trial"
+        self.boot = manifest.identity(self.lower)
+        cmdline = (self.root / "proc/cmdline").read_text().split()
+        slots = [arg.removeprefix("rauc.slot=") for arg in cmdline if arg.startswith("rauc.slot=")]
+        require(slots in (["A"], ["B"]), "deployment requires a booted NanoKVM A/B slot")
+        require(f"onekvm.build-id={build_id(self.boot)}" in cmdline,
+                "bootloader and immutable image build IDs differ")
+        require((self.root / "proc/sys/kernel/osrelease").read_text().strip() == self.boot["kernel_release"],
+                "running kernel release differs from the base image")
+        self.slot = slots[0]
+        self.db = self.root / "data/pkg-state/slots" / self.slot / "opkg"
+        self.root_db = manifest.image_database(self.lower)
+        self.boot["slot"] = self.slot
+
+    @contextlib.contextmanager
+    def lock(self, opkg=True):
+        directory = self.root / "run/onekvm"
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "extension-manager.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise Invalid("another deployment, RAUC or extension operation is running") from exc
+            with contextlib.ExitStack() as held:
+                if opkg:
+                    # opkg uses a POSIX record lock on this inode.
+                    path = self.root / "run/opkg.lock"
+                    stream = held.enter_context(path.open("a"))
+                    try:
+                        fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise Invalid("opkg is running") from exc
+                yield
+
+    def initialize_storage(self):
+        self.generations.mkdir(parents=True, exist_ok=True)
+        if self.directory.stat().st_dev != (self.root / "mnt/storage").stat().st_dev:
+            raise Invalid("deployment storage is outside persistent userdata")
+
+    def state(self):
+        if not self.state_path.exists():
+            return None
+        state = read_json(self.state_path)
+        require(state["boot"] == self.boot,
+                "deployment belongs to a different slot or image; boot its original slot")
+        return state
+
+    def set_state(self, state):
+        save(self.state_path, manifest.encoded(state))
+
+    def load(self, identifier):
+        require(manifest.DIGEST.fullmatch(identifier), "invalid deployment ID")
+        location = self.generations / identifier
+        raw = (location / "manifest.json").read_bytes()
+        require(manifest.digest(raw) == identifier, "stored deployment manifest is damaged")
+        data = json.loads(raw)
+        metadata = read_json(location / "metadata.json")
+        for name, package in data["packages"].items():
+            require(manifest.digest(manifest.encoded(metadata[name])) == package["metadata_sha256"],
+                    f"stored metadata is damaged: {name}")
+        return data, metadata
+
+    def capacity(self, location, bytes_needed, objects=0):
+        info = os.statvfs(location)
+        require(info.f_bavail * info.f_frsize >= bytes_needed + RESERVE,
+                f"insufficient storage at {location} (need {bytes_needed + RESERVE} bytes)")
+        require(not info.f_files or info.f_favail >= objects + 32,
+                f"insufficient free inodes at {location}")
+
+    def store(self, proposed, source):
+        self.initialize_storage()
+        require(proposed.get("schema") == 1, "unsupported deployment manifest schema")
+        names = proposed["applications"]
+        archives = {}
+        for name in names:
+            package = proposed["packages"][name]
+            if package["source"] == "ipk":
+                archive = package["archive"]
+                require(Path(archive).name == archive and archive.endswith(".ipk"), "unsafe IPK filename")
+                require(archive not in archives, "duplicate IPK filename")
+                archives[archive] = package["sha256"]
+        require(proposed["image"] == manifest.identity(self.lower), "deployment image or kernel mismatch")
+        require(names == self.components(), "deployment must include the installed language selection")
+        canonical = manifest.encoded(proposed)
+        identifier = manifest.digest(canonical)
+        location = self.generations / identifier
+        if location.is_dir():
+            self.load(identifier)
+            return identifier
+        objects = [value for name in names if proposed["packages"][name]["source"] == "ipk"
+                   for value in proposed["packages"][name]["files"].values() if "sha256" in value]
+        archive_bytes = sum((source / name).stat().st_size for name in archives)
+        self.capacity(self.directory, archive_bytes + sum(obj["size"] for obj in objects), len(objects))
+        # An interrupted stage is isolated from every generation. Under the
+        # manager lock it is safe to discard an incomplete stage and retry.
+        stage = self.directory / "stage"
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(mode=0o700)
+        try:
+            payload = stage / "objects"
+            payload.mkdir()
+            inputs = stage / "inputs"
+            inputs.mkdir()
+            for archive, checksum in archives.items():
+                target = inputs / archive
+                shutil.copyfile(source / archive, target)
+                require(manifest.file_digest(target) == checksum, f"IPK SHA-256 mismatch: {archive}")
+            verified, metadata = manifest.compose(
+                self.lower, sorted(inputs.iterdir()), set(names) - manifest.APPLICATIONS, payload)
+            require(verified == proposed, "manifest differs from the verified image and package payload")
+            shutil.rmtree(inputs)
+            save(stage / "manifest.json", canonical)
+            save(stage / "metadata.json", manifest.encoded(metadata))
+            # Payload objects must be durable before publishing their ID.
+            run("sync", "-f", str(stage))
+            stage.rename(location)
+            sync_dir(self.generations)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+        return identifier
+
+    def components(self):
+        database = manifest.database(self.db / "status")
+        languages = [name for name, (fields, _) in database.items()
+                     if name.startswith("onekvm-l10n-") and manifest.installed(fields)]
+        return manifest.packages_for(manifest.database(self.root_db / "status"), languages)
+
+    def base(self):
+        proposed, _ = manifest.compose(self.lower, [], set(self.components()) - manifest.APPLICATIONS)
+        return self.store(proposed, self.directory)
+
+    def checked_boot(self):
+        if self.root == Path("/"):
+            mounts = (self.root / "proc/self/mountinfo").read_text().splitlines()
+            mounted = {entry.split()[4] for entry in mounts}
+            require({"/mnt/.rofs", "/mnt/storage"} <= mounted,
+                    "deployment requires the NanoKVM immutable root and persistent storage mounts")
+        require((self.db / ".baseline-build-id").read_text().strip() == build_id(self.boot)
+                and (self.db / ".baseline-kernel-magic").read_text().strip() == self.boot["kernel_magic"],
+                "slot opkg baseline does not match the booted image")
+        require((self.root / "var/lib/opkg").resolve() == self.db.resolve(),
+                "opkg database does not belong to the booted slot")
+
+    def check_primary(self):
+        rauc = self.root / "etc/rauc/system.conf"
+        require("pre-install=/usr/libexec/onekvm/deployment-rauc-pre-install" in rauc.read_text()
+                and os.access(self.root / "usr/libexec/onekvm/deployment-rauc-pre-install", os.X_OK),
+                "install the NanoKVM deployment RAUC guard before adopting or switching")
+        require(not (self.root / "mnt/storage/onekvm/.image-refresh-pending").exists(),
+                "complete the pending image overlay refresh before deploying applications")
+        require(run("/usr/libexec/onekvm/nanokvm-bootchooser", "get-primary").stdout.strip() == self.slot,
+                "RAUC scheduled another slot; reboot or restore the current primary before deploying")
+        result = run("systemctl", "is-active", "--quiet", "rauc.service", check=False)
+        if result.returncode == 0:
+            operation = run("busctl", "--auto-start=no", "get-property", "de.pengutronix.rauc",
+                            "/", "de.pengutronix.rauc.Installer", "Operation").stdout.strip()
+            require(operation == 's "idle"', "RAUC is busy")
+
+    def source(self, identifier, package, path, descriptor):
+        if package["source"] == "image":
+            return self.lower / path[1:]
+        return self.generations / identifier / "objects" / descriptor["sha256"]
+
+    def validate_objects(self, identifier, data):
+        scanned = set()
+        for path, (name, descriptor) in selection(data).items():
+            if "sha256" not in descriptor or data["packages"][name]["source"] == "image":
+                continue
+            source = self.generations / identifier / "objects" / descriptor["sha256"]
+            if source in scanned:
+                continue
+            actual = manifest.object_at(source)
+            require(actual and actual.get("sha256") == descriptor["sha256"],
+                    f"staged payload is damaged: {path}")
+            scanned.add(source)
+
+    def check_packages(self, data, candidate=False):
+        database = manifest.database(self.db / "status")
+        installed = {name: fields for name, (fields, _) in database.items() if manifest.installed(fields)}
+        selected = set(data["applications"])
+        baseline = manifest.database(self.root_db / "status")
+        for name, package in data["packages"].items():
+            if candidate and name in selected:
+                continue
+            fields = installed.get(name, {})
+            require(fields.get("Version") == package["version"] and
+                    fields.get("Architecture") == package["architecture"],
+                    f"installed package identity differs for {name}")
+            if candidate and name not in selected:
+                for path, expected in package["files"].items():
+                    manifest.check_parents(self.root, path)
+                    require(manifest.object_at(self.root / path[1:]) == expected,
+                            f"immutable dependency {name} has an override at {path}")
+        if candidate:
+            _, metadata = self.load(manifest.digest(manifest.encoded(data)))
+            for name in selected:
+                installed[name] = (manifest.control(metadata[name]["control"])
+                                   if metadata[name].get("control") else
+                                   baseline[name][0])
+            dependencies = manifest.dependency_closure(sorted(selected), installed)
+            require(dependencies == set(data["packages"]), "live opkg dependency selection differs from the manifest")
+
+    def check_paths(self, current, target, allow_drift=False, compare_units=True):
+        paths = selection(current)
+        candidate_paths = selection(target)
+        for relative in sorted(paths.keys() | candidate_paths.keys()):
+            manifest.check_parents(self.root, relative)
+            descriptor = manifest.object_at(self.root / relative[1:])
+            expected = paths.get(relative, (None, None))[1]
+            if not manifest.managed_path(relative):
+                require(expected == candidate_paths.get(relative, (None, None))[1],
+                        f"deployment changes a protected path: {relative}")
+                continue
+            if (compare_units and
+                    relative.startswith(("/usr/lib/systemd/system/", "/usr/lib/systemd/system-preset/",
+                                         "/usr/lib/systemd/network/"))
+                    and relative not in {"/usr/lib/systemd/system/" + CORE,
+                                         "/usr/lib/systemd/system/" + SYSTEM_NETWORK}
+                    and not relative.startswith("/usr/lib/systemd/system/" + CORE + ".d/")):
+                require(expected == candidate_paths.get(relative, (None, None))[1],
+                        f"{relative} changes another system unit; use the signed image update")
+            require(not descriptor or not (descriptor.keys() & {"directory", "special"}),
+                    f"unexpected file type at {relative}")
+            require(allow_drift or descriptor == expected, f"unknown live override: {relative}; run audit")
+        claims = paths.keys() | candidate_paths.keys()
+        selected = set(target["applications"])
+        for info in self.db.joinpath("info").glob("*.list"):
+            name = info.stem
+            if name not in selected:
+                conflicts = claims & manifest.package_paths(self.db, name)
+                require(not conflicts, f"{name} also owns application file {min(conflicts) if conflicts else ''}")
+
+    def measure_switch(self, current, target):
+        current_paths, target_paths = selection(current), selection(target)
+        # Reserve space for any interrupted restoration, including new blocks
+        # for both directions and the opkg database writes.
+        candidates = [desc for paths, other in [(current_paths, target_paths), (target_paths, current_paths)]
+                      for path, (_, desc) in paths.items() if desc != other.get(path, (None, None))[1]]
+        budget = sum(max(4096, obj.get("size", 0)) for obj in candidates) + (1024 * 1024)
+        self.capacity(self.root / "usr", budget, len(candidates))
+
+    def write_path(self, path, descriptor, source, nonce):
+        target = self.root / path[1:]
+        manifest.check_parents(self.root, path)
+        temporary = target.with_name("." + target.name + ".onekvm-" + nonce)
+        require(not temporary.is_dir(), f"unexpected transaction temporary directory: {temporary}")
+        temporary.unlink(missing_ok=True)
+        if manifest.object_at(target) == descriptor:
+            return
+        if descriptor is None:
+            target.unlink(missing_ok=True)
+            return
+        missing = []
+        for parent in target.parents:
+            if parent.is_dir():
+                break
+            missing.append(parent)
+        for parent in reversed(missing):
+            parent.mkdir()
+            parent.chmod(0o755)
+        if "link" in descriptor:
+            temporary.symlink_to(descriptor["link"])
+        else:
+            shutil.copyfile(source, temporary)
+            temporary.chmod(descriptor["mode"])
+        temporary.replace(target)
+
+    def apply(self, identifier, counterpart, nonce):
+        data, metadata = self.load(identifier)
+        other, _ = self.load(counterpart)
+        paths = selection(data)
+        for path in sorted(paths.keys() | selection(other).keys()):
+            if manifest.managed_path(path):
+                name, descriptor = paths.get(path, (None, None))
+                source = (self.source(identifier, data["packages"][name], path, descriptor)
+                          if descriptor and "sha256" in descriptor else None)
+                self.write_path(path, descriptor, source, nonce)
+        status = manifest.database(self.db / "status")
+        baseline = manifest.database(self.root_db / "status")
+        for name in data["applications"]:
+            package = data["packages"][name]
+            if package["source"] == "image":
+                status[name] = baseline[name]
+                file_list = (self.root_db / "info" / (name + ".list")).read_bytes()
+            else:
+                stanza = metadata[name]["control"].strip() + "\nStatus: install ok installed"
+                status[name] = (manifest.control(stanza), stanza)
+                file_list = ("\n".join(sorted(package["files"])) + "\n").encode()
+            for suffix in manifest.METADATA | {"list"}:
+                path = self.db / "info" / f"{name}.{suffix}"
+                payload = file_list if suffix == "list" else metadata[name].get(suffix, "").encode()
+                if payload:
+                    if not path.exists() or path.read_bytes() != payload:
+                        save(path, payload, 0o755 if suffix in {"preinst", "postinst", "prerm", "postrm"} else 0o644)
+                else:
+                    path.unlink(missing_ok=True)
+        save(self.db / "status", ("\n\n".join(stanza for _, stanza in status.values()) + "\n\n").encode(),
+             0o644)
+        run("sync", "-f", str(self.root / "usr"), str(self.db))
+
+    def config_preflight(self, before, after):
+        # This hook may be installed by the configuration compatibility layer.
+        # It sees both exact CLI binaries and must only inspect current data.
+        hook = self.root / "usr/libexec/onekvm/check-deployment-config"
+        old_data, _ = self.load(before)
+        new_data, _ = self.load(after)
+        if selection(old_data)[CLI_PATH][1] == selection(new_data)[CLI_PATH][1]:
+            return
+        require(os.access(hook, os.X_OK),
+                "changing Core/CLI requires the persistent configuration compatibility checker")
+        with tempfile.TemporaryDirectory(dir=self.directory, prefix=".config-check-") as temp:
+            binaries = []
+            for label, identifier, data in (("old", before, old_data), ("new", after, new_data)):
+                name, descriptor = selection(data)[CLI_PATH]
+                path = Path(temp) / label
+                shutil.copyfile(self.source(identifier, data["packages"][name], CLI_PATH, descriptor), path)
+                path.chmod(0o700)
+                binaries.append(path)
+            run(str(hook), *(str(path) for path in binaries))
+
+    def stop(self):
+        save(self.quiesced, b"1\n")
+        self.trial.unlink(missing_ok=True)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "stop", CORE)
+
+    def start(self):
+        run("systemctl", "daemon-reload")
+        # Run the existing oneshot against the latest persisted config on both
+        # directions. Never restore snapshots of config or runtime SSH keys.
+        run("systemctl", "restart", SYSTEM_NETWORK)
+        save(self.trial, b"1\n")
+        self.quiesced.unlink(missing_ok=True)
+        run("systemctl", "start", CORE)
+
+    def health(self, data, configured=None):
+        run("systemctl", "is-active", "--quiet", CORE)
+        run("systemctl", "is-active", "--quiet", SYSTEM_NETWORK)
+        run("busctl", "--timeout=3s", "status", "org.onekvm.Core1")
+        pid = int(run("systemctl", "show", "--value", "-p", "MainPID", CORE).stdout)
+        server = selection(data)["/usr/bin/onekvm-server"][1]
+        require(pid > 1 and manifest.file_digest(self.root / "proc" / str(pid) / "exe") == server["sha256"],
+                "running Core does not match the deployment")
+        sockets = run("systemctl", "show", "--value", "-p", "Listen", "onekvm.socket").stdout
+        ports = re.findall(r":([0-9]+) \(Stream\)", sockets)
+        for port in ports:
+            for protocol in ("https", "http"):
+                result = run("curl", "--noproxy", "*", "--silent", "--insecure", "--max-time", "2",
+                             "--write-out", "\n%{http_code}",
+                             f"{protocol}://127.0.0.1:{port}/api/auth/status", check=False)
+                body, _, status = result.stdout.rpartition("\n")
+                if result.returncode == 0 and status == "200" and body.startswith("{"):
+                    reply = json.loads(body)
+                    if isinstance(reply.get("configured"), bool) and isinstance(reply.get("authenticated"), bool):
+                        require(configured is None or reply["configured"] == configured,
+                                "Core configuration state changed during deployment")
+                        return reply["configured"]
+        raise Invalid("Core management health failed (including HTTP 503 configuration failsafe)")
+
+    def adopt(self, identifier):
+        require(self.state() is None, "already adopted; use activate to change the combination")
+        current, _ = self.load(identifier)
+        base = self.base()
+        self.checked_boot()
+        self.check_primary()
+        self.check_packages(current)
+        self.check_packages(current, candidate=True)
+        self.check_paths(current, self.load(base)[0], compare_units=False)
+        self.validate_objects(identifier, current)
+        configured = self.health(current)
+        self.check_primary()
+        save(self.guard, (self.slot + "\n").encode())
+        self.set_state({"boot": self.boot, "base": base, "current": identifier, "previous": None,
+                        "configured": configured})
+
+    def recover(self, state, boot=False):
+        pending = state.get("pending")
+        if not pending:
+            self.pending.unlink(missing_ok=True)
+            return
+        source, target = pending["from"], pending["to"]
+        self.validate_objects(source, self.load(source)[0])
+        if not boot:
+            self.stop()
+        self.apply(source, target, pending["nonce"])
+        if not boot:
+            self.start()
+            self.health(self.load(source)[0], pending["configured"])
+        del state["pending"]
+        self.set_state(state)
+        self.pending.unlink(missing_ok=True)
+        self.trial.unlink(missing_ok=True)
+        sync_dir(self.directory)
+
+    def switch(self, identifier, detach=False, repair=False, rollback=False):
+        state = self.state()
+        require(state, "adopt a verified current deployment first")
+        self.checked_boot()
+        self.recover(state)
+        current_id = state["current"]
+        identifier = identifier or current_id
+        current, _ = self.load(current_id)
+        target, _ = self.load(identifier)
+        if detach:
+            require(identifier == state["base"], "detach target must be the image baseline")
+        self.check_primary()
+        self.check_packages(current)
+        self.check_packages(target, candidate=True)
+        self.check_paths(current, target, allow_drift=repair)
+        self.validate_objects(current_id, current)
+        self.validate_objects(identifier, target)
+        if identifier == current_id and not (detach or repair):
+            self.health(current)
+            return identifier
+        self.measure_switch(current, target)
+        self.config_preflight(current_id, identifier)
+        configured = self.health(current) if not repair else state["configured"] or None
+        if repair:
+            self.preserve_drift(current)
+        self.check_primary()
+        save(self.pending, b"1\n")
+        nonce = os.urandom(8).hex()
+        state["pending"] = {"from": current_id, "to": identifier, "configured": configured, "nonce": nonce}
+        self.set_state(state)
+        try:
+            self.stop()
+            self.apply(identifier, current_id, nonce)
+            self.start()
+            state["configured"] = self.health(target, configured)
+        except (Exception, KeyboardInterrupt):
+            self.recover(state)
+            raise
+        del state["pending"]
+        if current_id != identifier:
+            state["current"], state["previous"] = identifier, current_id
+            state["last_switch"] = "rollback" if rollback else "activate"
+        self.set_state(state)
+        self.pending.unlink(missing_ok=True)
+        self.trial.unlink(missing_ok=True)
+        sync_dir(self.directory)
+        if detach:
+            self.state_path.unlink()
+            sync_dir(self.directory)
+            self.guard.unlink(missing_ok=True)
+            sync_dir(self.directory)
+        return identifier
+
+    def preserve_drift(self, data):
+        with tempfile.TemporaryDirectory(prefix=".override-", dir=self.directory) as local:
+            directory = Path(local)
+            entries = {}
+            for path, (_, expected) in selection(data).items():
+                if not manifest.managed_path(path):
+                    continue
+                source = self.root / path[1:]
+                actual = manifest.object_at(source)
+                if actual == expected:
+                    continue
+                entries[path] = actual
+                if actual and "sha256" in actual:
+                    shutil.copyfile(source, directory / actual["sha256"])
+            if entries:
+                save(directory / "paths.json", manifest.encoded(entries))
+                run("sync", "-f", str(directory))
+                directory.rename(self.directory / ("override-" + directory.name.removeprefix(".override-")))
+                sync_dir(self.directory)
+
+    def audit(self, paths):
+        state = self.state()
+        current = (self.load(state["current"])[0] if state else manifest.compose(
+            self.lower, [], set(self.components()) - manifest.APPLICATIONS)[0])
+        base = self.load(state["base"])[0] if state else current
+        selected = {path: (name, descriptor) for name, pkg in current["packages"].items()
+                    if name not in current["applications"] for path, descriptor in pkg["files"].items()}
+        selected.update(selection(current))
+        image_paths = selection(base)
+        known = selection(current).keys() | image_paths.keys()
+        if state and state.get("previous"):
+            known |= selection(self.load(state["previous"])[0]).keys()
+        queried = set(paths)
+        if not queried:
+            queried.update(known)
+            for relative in MANAGED_TREES:
+                tree = self.root / relative[1:]
+                queried.update("/" + str(path.relative_to(self.root)) for path in tree.rglob("*")
+                               if path.is_symlink() or path.is_file())
+        for path in sorted(queried):
+            require(manifest.allowed_path(path), f"invalid audit path: {path}")
+            manifest.check_parents(self.root, path)
+            installed = manifest.object_at(self.root / path[1:])
+            name, expected = selected.get(path, (None, None))
+            if name and installed == expected:
+                source = current["packages"][name]["source"]
+                classification = ("debug-package" if source == "ipk" and ".debug" in
+                                  current["packages"][name]["version"] else source)
+            elif installed is None and name is None:
+                classification = "absent"
+            else:
+                classification = "unknown-override"
+            print(json.dumps({"path": path, "source": classification, "package": name,
+                              "actual": installed, "expected": expected}, sort_keys=True))
+        if not paths or "/usr/bin/onekvm-server" in paths:
+            result = run("systemctl", "show", "--value", "-p", "MainPID", CORE, check=False)
+            pid = result.stdout.strip()
+            if pid.isdecimal() and int(pid) > 1:
+                live = self.root / "proc" / pid / "exe"
+                try:
+                    checksum = manifest.file_digest(live)
+                except FileNotFoundError:
+                    checksum = None
+                expected = selected["/usr/bin/onekvm-server"][1]["sha256"]
+                print(json.dumps({"path": f"/proc/{pid}/exe", "package": "onekvm-core",
+                                  "source": "running-deployment" if checksum == expected else "unknown-override",
+                                  "actual": checksum, "expected": expected}, sort_keys=True))
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="action", required=True)
+    create = commands.add_parser("manifest", help="write a manifest from an extracted release rootfs and exact IPKs")
+    create.add_argument("--base", type=Path, required=True)
+    create.add_argument("--language", action="append")
+    create.add_argument("--output", type=Path, required=True)
+    create.add_argument("ipk", type=Path, nargs="*")
+    prepare = commands.add_parser("prepare", help="verify and stage a manifest with its IPKs")
+    prepare.add_argument("manifest", type=Path)
+    prepare.add_argument("--packages", type=Path)
+    for name in ("adopt", "activate"):
+        commands.add_parser(name).add_argument("id")
+    commands.add_parser("rollback").add_argument("--to")
+    commands.add_parser("discard").add_argument("id")
+    for name in ("detach", "repair", "status"):
+        commands.add_parser(name)
+    commands.add_parser("audit").add_argument("path", nargs="*")
+    commands.add_parser("recover").add_argument("--boot", action="store_true")
+    return parser.parse_args()
+
+
+def main():
+    options = arguments()
+    if options.action == "manifest":
+        result, _ = manifest.compose(options.base, options.ipk, options.language)
+        save(options.output, manifest.encoded(result))
+        print(manifest.digest(manifest.encoded(result)))
+        return
+    require(os.geteuid() == 0, "a root shell is required")
+    if options.action in {"activate", "rollback", "detach", "repair"} and not options.worker:
+        # Continue across an SSH interruption and recover a killed worker.
+        command = ["systemd-run", "--unit=" + UNIT, "--wait", "--collect",
+                   "--property=OnFailure=onekvm-deployment-recover.service",
+                   "--property=RuntimeMaxSec=300", str(Path(__file__).resolve()), "--worker", *sys.argv[1:]]
+        os.execvp(command[0], command)
+    deployment = Deployment("/")
+    with deployment.lock(opkg=options.action != "recover" or not options.boot):
+        command = options.action
+        state = deployment.state()
+        if state and state.get("pending") and command not in {"status", "audit", "recover"}:
+            deployment.recover(state)
+        if command == "prepare":
+            deployment.checked_boot()
+            print(deployment.store(read_json(options.manifest), options.packages or options.manifest.parent))
+        elif command == "adopt":
+            deployment.adopt(options.id)
+        elif command == "activate":
+            print(deployment.switch(options.id))
+        elif command == "rollback":
+            require(state and state.get("previous"), "no previous deployment")
+            target = options.to
+            if target:
+                require(target in (state["current"], state["previous"]), "rollback target is neither current nor previous")
+            else:
+                target = state["current"] if state.get("last_switch") == "rollback" else state["previous"]
+            print(deployment.switch(target, rollback=True))
+        elif command == "detach":
+            if state:
+                print(deployment.switch(state["base"], detach=True))
+            else:
+                deployment.guard.unlink(missing_ok=True)
+        elif command == "repair":
+            print(deployment.switch(None, repair=True))
+        elif command == "discard":
+            identifier = options.id
+            deployment.load(identifier)
+            references = {state.get(key) for key in ("base", "current", "previous")} if state else set()
+            require(identifier not in references, "deployment is retained for rollback or in use")
+            shutil.rmtree(deployment.generations / identifier)
+            sync_dir(deployment.generations)
+        elif command == "status":
+            result = state or {"boot": deployment.boot, "current": None}
+            result["prepared"] = sorted(path.name for path in deployment.generations.glob("*"))
+            print(json.dumps(result, indent=2, sort_keys=True))
+        elif command == "audit":
+            deployment.audit(options.path)
+        elif command == "recover" and state:
+            deployment.recover(state, boot=options.boot)
+
+
+if __name__ == "__main__":
+    try:
+        os.umask(0o077)
+        signal.signal(signal.SIGTERM, signal.getsignal(signal.SIGINT))
+        main()
+    except (Invalid, OSError, KeyError, ValueError, KeyboardInterrupt, subprocess.SubprocessError,
+            manifest.tarfile.TarError) as error:
+        print(f"onekvm-deploy: {error}", file=sys.stderr)
+        sys.exit(1)
