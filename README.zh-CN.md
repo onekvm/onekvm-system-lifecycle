@@ -21,6 +21,9 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 [A/B 槽健康检查](rauc-health/README.md)确认或拒绝当前启动的槽，启动成功后清除
 启动尝试计数。
 
+[存储布局](storage/README.md)描述所有 OneKVM 机型的启动分区、A/B 槽和 userdata
+分区，供首次启动、运行中的系统、Recovery 和镜像构建使用。
+
 [临时 USB ADB](adb/README.md) 提供经过明确确认的本地调试，不依赖 Core 或网络。
 服务不随开机启动；调试期间暂停原本运行中的看门狗，清理时恢复。
 
