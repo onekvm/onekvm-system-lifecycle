@@ -24,6 +24,9 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 [存储布局](storage/README.md)描述所有 OneKVM 机型的启动分区、A/B 槽和 userdata
 分区，供首次启动、运行中的系统、Recovery 和镜像构建使用。
 
+[采集芯片初始化](capture-chip-init/README.md)在 Core 启动前运行机型的采集芯片
+hook，例如桥片固件升级。
+
 [临时 USB ADB](adb/README.md) 提供经过明确确认的本地调试，不依赖 Core 或网络。
 服务不随开机启动；调试期间暂停原本运行中的看门狗，清理时恢复。
 
