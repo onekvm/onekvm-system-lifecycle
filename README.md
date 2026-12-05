@@ -22,6 +22,9 @@ and that reset does not update the dump file.
 Machine-specific partition creation, first-boot migration, and hardware health
 checks remain in each machine support repository.
 
+[A/B slot health](rauc-health/README.md) confirms or rejects the booted slot
+and clears the boot attempt counter after a successful start.
+
 [Temporary USB ADB](adb/README.md) provides explicitly confirmed local debugging
 without Core or network access. Its static service has no boot activation; it
 pauses an active watchdog during debugging and restores it on cleanup.
