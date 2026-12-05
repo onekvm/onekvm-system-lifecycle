@@ -10,6 +10,9 @@ recovery. Slot health also skips NFS roots.
 | `onekvm-rauc-failure.service` | Runs when the health check fails. `handle-slot-failure` marks the booted slot bad and reboots. If marking fails, the system keeps running. |
 | `onekvm-boot-success.timer` | After 2 minutes of normal operation, `clear-boot-retry` deletes `/boot/boot_retry_time.txt`, but only while `onekvm.service` and slot health are active. |
 
+Boards that must load drivers before the health check order the unit with a
+drop-in in their own layer.
+
 Read-only update status requests use the cached status. Updates and slot
 switches invalidate it and start RAUC on demand.
 
