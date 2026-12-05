@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check carrier geometry, root detection and oversized roots before creating output."""
 import importlib.util
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -169,7 +170,7 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(builder.digest(output, size=12 + 480), image_hash)
 
     def test_exact_slot_capacity_is_accepted(self):
-        for profile in ('nanokvm', 'picokvm-sd'):
+        for profile in ('nanokvm', 'go-sd', 'picokvm-sd'):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as work:
                 directory = Path(work)
                 boot, root = self.inputs(directory, profile, slot_bytes(profile))
@@ -181,6 +182,41 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(count * 512, 2 * CAPACITY)
         self.assertEqual(builder.PROFILE_IDS['picokvm-sd'], 5)
         self.assertEqual(builder.MACHINE_NAMES['picokvm-sd'], 'onekvm-picokvm')
+
+    def test_go_keeps_the_pro_sd_offsets_and_its_disk_id(self):
+        self.assertEqual(builder.LAYOUTS['go-sd'][:4], (0x4f4b5647, 2048, 262144, 264192))
+        self.assertEqual(builder.LAYOUTS['go-sd'][4:], builder.LAYOUTS['pro-sd'][4:])
+        self.assertIn('go-sd', builder.BOOT_PREFIX_PROFILES)
+        self.assertEqual((builder.PROFILE_IDS['go-sd'], builder.MEDIA_IDS['go-sd']), (4, 1))
+        self.assertEqual(builder.MACHINE_NAMES['go-sd'], 'onekvm-nanokvm-go')
+        self.assertEqual(len(set(builder.PROFILE_IDS.values())), len(builder.PROFILE_IDS))
+
+    def test_go_writes_root_a_at_the_installed_p2_after_the_used_fat(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            boot, root = self.inputs(directory, 'go-sd', 8192)
+            output = directory / 'image'
+            builder.build('go-sd', boot, root, output, 'test')
+            with output.open('rb') as source:
+                mbr = source.read(512)
+                source.seek(264192 * 512)
+                self.assertEqual(source.read(4), b'hsqs')
+            # p1 is the whole FAT32 partition, active; p2 holds only the root image.
+            self.assertEqual((mbr[446], mbr[450]), (0x80, 0x0c))
+            self.assertEqual(struct.unpack_from('<II', mbr, 454), (2048, 262144))
+            self.assertEqual(struct.unpack_from('<II', mbr, 470), (264192, 16))
+            self.assertEqual(mbr[478:510], bytes(32))
+            # The free FAT space between the prefix and p2 stays a hole.
+            fd = os.open(output, os.O_RDONLY)
+            try:
+                self.assertEqual(os.lseek(fd, 2048 * 512 + 36 * MIB, os.SEEK_HOLE), 2048 * 512 + 36 * MIB)
+                self.assertEqual(os.lseek(fd, 2048 * 512 + 36 * MIB, os.SEEK_DATA), 264192 * 512)
+            finally:
+                os.close(fd)
+            manifest = dict(line.split('=', 1) for line in Path(str(output) + '.manifest').read_text().splitlines())
+            self.assertEqual(manifest['bootloader_firmware'], 'spl-atf-uboot-in-fat')
+            self.assertEqual(manifest['rootfs_b_firstboot'], 'copy-A')
+            self.assertEqual(manifest['first_boot_partitions'], '2')
 
     def test_picokvm_raw_loaders_go_between_the_mbr_and_the_boot_partition(self):
         with tempfile.TemporaryDirectory() as work:
