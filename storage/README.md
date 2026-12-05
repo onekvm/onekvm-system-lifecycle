@@ -27,8 +27,18 @@ mounts the boot FAT on `/boot`. It does not run on NFS roots.
 `build-image.py` assembles the compact SD carrier images and the eMMC image at
 build time. Firstboot later turns an SD carrier into the full four-partition
 layout. The Pro eMMC image uses kernel command-line partitions and keeps the
-vendor bootloader prefix and raw A/B boot ranges. Every image ends with a
-512-byte trailer holding its profile and SHA-256; check it before choosing an SD
-or eMMC writer.
+vendor bootloader prefix and raw A/B boot ranges. The PicoKVM image already has
+the installed boot partition and root A at its installed offset, but holds only
+the used part of the boot FAT; its loaders sit between the MBR and the boot
+partition. Its firstboot adds slot B and userdata without moving either. Every
+image ends with a 512-byte trailer holding its profile and SHA-256; check it
+before choosing an SD or eMMC writer.
+
+| Profile | Trailer ID | Machine |
+| --- | --- | --- |
+| `nanokvm` | 1 | `onekvm-nanokvm` |
+| `pro-sd` | 2 | `onekvm-nanokvm-pro` |
+| `pro-emmc` | 3 | `onekvm-nanokvm-pro` |
+| `picokvm-sd` | 5 | `onekvm-picokvm` |
 
 Run `sh test-storage-layout.sh` and `python3 test-build-image.py` after a change.

@@ -10,12 +10,43 @@ spec = importlib.util.spec_from_file_location('builder', Path(__file__).resolve(
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 CAPACITY = 128 * 1024 * 1024
+MIB = 1024 * 1024
+
+
+def fat32(path, sectors, used_bytes):
+    """A FAT32 image of SECTORS sectors whose last used cluster ends at USED_BYTES."""
+    reserved, fat_sectors = 32, (sectors * 4 + 511) // 512
+    data = reserved + 2 * fat_sectors
+    bpb = bytearray(512)
+    struct.pack_into('<HBHBHxHxH', bpb, 11, 512, 1, reserved, 2, 0, 0, 0)
+    struct.pack_into('<I4xI', bpb, 32, sectors, fat_sectors)
+    bpb[510:512] = b'\x55\xaa'
+    last = (used_bytes // 512) - data + 1
+    with path.open('wb') as dest:
+        dest.truncate(sectors * 512)
+        dest.write(bpb)
+        for n in (2, last):
+            dest.seek(reserved * 512 + 4 * n)
+            dest.write(struct.pack('<I', 0x0fffffff))
+        dest.seek(used_bytes - 1)
+        dest.write(b'\x01')
+        # Free space that must not reach the image.
+        dest.seek(sectors * 512 - 1)
+        dest.write(b'\x02')
+
+
+def slot_bytes(profile):
+    return builder.LAYOUTS[profile][4] * 512
 
 class ImageTests(unittest.TestCase):
     def inputs(self, directory, profile, size=4096, fs='squashfs'):
         boot, root = directory / 'boot', directory / 'root'
-        with boot.open('wb') as dest:
-            dest.truncate((builder.LAYOUTS[profile][2] * 512) if profile == 'pro-emmc' else 36 * 1024 * 1024)
+        if profile in builder.BOOT_PREFIX_PROFILES:
+            # The used FAT ends 3 KiB into its 36th MiB.
+            fat32(boot, builder.LAYOUTS[profile][2], 35 * MIB + 3072)
+        else:
+            with boot.open('wb') as dest:
+                dest.truncate((builder.LAYOUTS[profile][2] * 512) if profile == 'pro-emmc' else 36 * 1024 * 1024)
         with root.open('wb') as dest:
             if size and fs == 'squashfs':
                 header = bytearray(48)
@@ -87,7 +118,7 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(manifest['file_sha256'], builder.digest(output))
                 self.assertEqual(Path(str(output) + '.sha256').read_text().split()[0],
                                  manifest['file_sha256'])
-                self.assertEqual(int(manifest['rootfs_slot_bytes']), CAPACITY)
+                self.assertEqual(int(manifest['rootfs_slot_bytes']), slot_bytes(profile))
                 self.assertEqual(int(manifest['installed_boot_sectors']) * 512, CAPACITY)
                 self.assertEqual(int(manifest['installed_rootfs_a_start_sector']), builder.LAYOUTS[profile][3])
                 self.assertEqual(int(manifest['userdata_start_sector']), builder.LAYOUTS[profile][6])
@@ -98,6 +129,22 @@ class ImageTests(unittest.TestCase):
                     self.assertNotIn('boot_selector_offset', manifest)
                     with output.open('rb') as source:
                         self.assertEqual(source.read(512), bytes(512))
+                elif profile in builder.BOOT_PREFIX_PROFILES:
+                    disk_id, boot_at, boot_size, root_at = builder.LAYOUTS[profile][:4]
+                    with output.open('rb') as source:
+                        mbr = source.read(512)
+                        source.seek(boot_at * 512 + 35 * MIB + 3071)
+                        last_used = source.read(1)
+                        source.seek((boot_at + boot_size) * 512 - 1)
+                        free_end = source.read(1)
+                    self.assertEqual(struct.unpack_from('<I', mbr, 440)[0], disk_id)
+                    self.assertEqual(struct.unpack_from('<II', mbr, 454), (boot_at, boot_size))
+                    self.assertEqual(struct.unpack_from('<II', mbr, 470), (root_at, 8))
+                    self.assertEqual(int(manifest['boot_prefix_bytes']), 36 * MIB)
+                    self.assertEqual(manifest['boot_sha256'], builder.digest(boot, size=36 * MIB))
+                    # The prefix keeps the last used cluster; the rest of p1 is not written.
+                    self.assertEqual((last_used, free_end), (b'\x01', b'\x00'))
+                    self.assertEqual(output.stat().st_size, root_at * 512 + 4096 + 512)
                 else:
                     with output.open('rb') as source:
                         mbr = source.read(512)
@@ -122,14 +169,62 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(builder.digest(output, size=12 + 480), image_hash)
 
     def test_exact_slot_capacity_is_accepted(self):
+        for profile in ('nanokvm', 'picokvm-sd'):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                boot, root = self.inputs(directory, profile, slot_bytes(profile))
+                builder.build(profile, boot, root, directory / 'image', 'test')
+
+    def test_picokvm_has_256_mib_slots_after_its_loaders(self):
+        _, boot_at, boot_size, a, count, b, data = builder.LAYOUTS['picokvm-sd']
+        self.assertEqual((boot_at, boot_size, a, b, data), (32768, 262144, 294912, 819200, 1343488))
+        self.assertEqual(count * 512, 2 * CAPACITY)
+        self.assertEqual(builder.PROFILE_IDS['picokvm-sd'], 5)
+        self.assertEqual(builder.MACHINE_NAMES['picokvm-sd'], 'onekvm-picokvm')
+
+    def test_picokvm_raw_loaders_go_between_the_mbr_and_the_boot_partition(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
-            boot, root = self.inputs(directory, 'nanokvm', CAPACITY)
-            builder.build('nanokvm', boot, root, directory / 'image', 'test')
+            boot, root = self.inputs(directory, 'picokvm-sd')
+            idbloader, uboot = directory / 'idbloader.img', directory / 'u-boot.img'
+            idbloader.write_bytes(b'RKNS' + bytes(100))
+            uboot.write_bytes(b'\x27\x05\x19\x56' + bytes(200))
+            output = directory / 'image'
+            builder.build('picokvm-sd', boot, root, output, 'test',
+                          [(idbloader, 64 * 512), (uboot, 16384 * 512)])
+            data = output.read_bytes()
+            self.assertEqual(data[64 * 512:64 * 512 + 104], idbloader.read_bytes())
+            self.assertEqual(data[16384 * 512:16384 * 512 + 204], uboot.read_bytes())
+            manifest = dict(line.split('=', 1) for line in Path(str(output) + '.manifest').read_text().splitlines())
+            self.assertEqual(manifest['raw_idbloader_img_offset'], str(64 * 512))
+            self.assertEqual(manifest['raw_u_boot_img_sha256'], builder.digest(uboot))
+            for at in (0, 32768 * 512 - 100):
+                with self.subTest(at=at), self.assertRaisesRegex(ValueError, 'between the MBR'):
+                    builder.build('picokvm-sd', boot, root, directory / 'bad', 'test', [(uboot, at)])
+            with self.assertRaisesRegex(ValueError, 'no raw payloads'):
+                boot, root = self.inputs(directory, 'nanokvm')
+                builder.build('nanokvm', boot, root, directory / 'bad', 'test', [(uboot, 16384 * 512)])
+
+    def test_boot_prefix_needs_the_whole_installed_fat(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            _, root = self.inputs(directory, 'picokvm-sd')
+            boot = directory / 'small'
+            fat32(boot, 131072, 3 * MIB)
+            with self.assertRaisesRegex(ValueError, 'whole 128 MiB boot partition'):
+                builder.build('picokvm-sd', boot, root, directory / 'image', 'test')
+            boot = directory / 'lying'
+            fat32(boot, 262144, 3 * MIB)
+            with boot.open('r+b') as dest:
+                dest.seek(32)
+                dest.write(struct.pack('<I', 131072))
+            with self.assertRaisesRegex(ValueError, 'boot FAT has 131072 sectors'):
+                builder.build('picokvm-sd', boot, root, directory / 'image', 'test')
+            self.assertFalse((directory / 'image').exists())
 
     def test_overflow_and_empty_root_are_rejected_without_output(self):
         for profile in builder.LAYOUTS:
-            for size in (0, CAPACITY + 1):
+            for size in (0, slot_bytes(profile) + 1):
                 with self.subTest(profile=profile, size=size), tempfile.TemporaryDirectory() as work:
                     directory = Path(work)
                     boot, root = self.inputs(directory, profile, size)

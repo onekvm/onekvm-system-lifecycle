@@ -3,6 +3,9 @@
 
 The firstboot hook turns either SD carrier into the final four-partition layout.
 eMMC uses Linux cmdline partitions, so its bootloader prefix has no MBR.
+Boot-prefix carriers (PicoKVM) already hold the installed boot partition and
+root A at its installed offset; the image carries only the used part of the
+boot FAT, and firstboot adds slot B and userdata without moving anything.
 """
 import argparse
 import hashlib
@@ -12,6 +15,7 @@ import shutil
 import struct
 
 ROOTFS_SLOT_SECTORS = 128 * 1024 * 1024 // 512
+MIB = 1024 * 1024
 
 # The image trailer is deliberately sector-sized.  It is outside every
 # partition/payload and is therefore ignored by the boot chain, while a host
@@ -24,15 +28,15 @@ TRAILER_VERSION = 1
 
 # Keep the IDs stable: the recovery image installer uses these values without
 # Python.  The profile also captures the board family, not only SD vs eMMC.
-PROFILE_IDS = {'nanokvm': 1, 'pro-sd': 2, 'pro-emmc': 3}
-MEDIA_IDS = {'nanokvm': 1, 'pro-sd': 1, 'pro-emmc': 2}
+PROFILE_IDS = {'nanokvm': 1, 'pro-sd': 2, 'pro-emmc': 3, 'picokvm-sd': 5}
+MEDIA_IDS = {'nanokvm': 1, 'pro-sd': 1, 'pro-emmc': 2, 'picokvm-sd': 1}
 MACHINE_NAMES = {'nanokvm': 'onekvm-nanokvm', 'pro-sd': 'onekvm-nanokvm-pro',
-                 'pro-emmc': 'onekvm-nanokvm-pro'}
+                 'pro-emmc': 'onekvm-nanokvm-pro', 'picokvm-sd': 'onekvm-picokvm'}
 
-def layout(disk_id, boot_at, boot_size, root_at, root_b_gap=0):
-    return (disk_id, boot_at, boot_size, root_at, ROOTFS_SLOT_SECTORS,
-            root_at + ROOTFS_SLOT_SECTORS + root_b_gap,
-            root_at + 2 * ROOTFS_SLOT_SECTORS + root_b_gap)
+def layout(disk_id, boot_at, boot_size, root_at, root_b_gap=0, slot=ROOTFS_SLOT_SECTORS):
+    return (disk_id, boot_at, boot_size, root_at, slot,
+            root_at + slot + root_b_gap,
+            root_at + 2 * slot + root_b_gap)
 
 # Stock SPL loads ddrinit, ATF, U-Boot and OP-TEE from fixed offsets.
 # optee_b ends at byte 20709376. The four OS partitions use the same sizes
@@ -49,7 +53,22 @@ LAYOUTS = {
     'nanokvm': layout(0x4f4b564d, 1, 262144, 264192, root_b_gap=2048),
     'pro-sd': layout(0x4f4b5650, 2048, 262144, 264192),
     'pro-emmc': layout(None, PRO_EMMC_BOOT_SECTOR, 262144, PRO_EMMC_ROOT_SECTOR),
+    # After the MBR, idbloader (sector 64) and U-Boot (sector 16384); 256 MiB slots.
+    'picokvm-sd': layout(0x4f4b504b, 32768, 262144, 294912, slot=524288),
 }
+
+# The boot input of these profiles is the installed boot FAT at full size.
+# Only its used prefix is written, root A sits at its installed offset, and
+# firstboot adds slot B and userdata around them.
+BOOT_PREFIX_PROFILES = {'picokvm-sd'}
+# Raw payloads (FILE@BYTE_OFFSET) each profile takes. SD profiles take them
+# only between the MBR sector and the boot partition.
+RAW_PROFILES = {'pro-emmc', 'picokvm-sd'}
+
+# Manifest values that differ by board.
+BOOTLOADER_FIRMWARE = {'nanokvm': 'fip-in-fat', 'pro-sd': 'absent', 'pro-emmc': 'absent',
+                       'picokvm-sd': 'raw-idbloader-uboot'}
+USERDATA_FIRSTBOOT = {'picokvm-sd': 'ext4-preserve-existing'}
 
 def digest(path, offset=0, size=None):
     result = hashlib.sha256()
@@ -65,6 +84,37 @@ def digest(path, offset=0, size=None):
             if size is not None:
                 size -= len(block)
     return result.hexdigest()
+
+
+def fat_used_bytes(path, sectors):
+    """Bytes from the start of a FAT16/32 image to the end of its last used cluster.
+
+    The image must be a whole file system of exactly SECTORS 512-byte sectors.
+    """
+    with open(path, 'rb') as source:
+        bpb = source.read(512)
+        sector, per_cluster, reserved, fats, root_entries, total16, fat16 = \
+            struct.unpack_from('<HBHBHxHxH', bpb, 11)
+        total32, fat32 = struct.unpack_from('<I4xI', bpb, 32)
+        if bpb[510:512] != b'\x55\xaa' or sector != 512 or not per_cluster or not fats:
+            raise ValueError('boot image is not a FAT file system')
+        total = total16 or total32
+        fat_sectors = fat16 or fat32
+        if total != sectors:
+            raise ValueError('boot FAT has %d sectors; the boot partition has %d' % (total, sectors))
+        data = reserved + fats * fat_sectors + (root_entries * 32 + sector - 1) // sector
+        clusters = (total - data) // per_cluster
+        if clusters < 4085:
+            raise ValueError('FAT12 boot images are not supported')
+        width = 2 if clusters < 65525 else 4
+        source.seek(reserved * sector)
+        table = source.read(fat_sectors * sector)
+    entries = struct.unpack('<%d%s' % (len(table) // width, 'H' if width == 2 else 'I'), table)
+    mask = 0xffff if width == 2 else 0x0fffffff
+    last = max((n for n in range(2, min(len(entries), clusters + 2)) if entries[n] & mask),
+               default=1)
+    # Cluster 2 is the first cluster of the data area.
+    return (data + (last - 1) * per_cluster) * sector
 
 
 def _fixed_ascii(value, size, field):
@@ -141,32 +191,40 @@ def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False)
     disk_id, boot_at, target_boot_size, target_root_at, slot_size, root_b, data_at = LAYOUTS[profile]
     boot_bytes = Path(boot).stat().st_size
     boot_size = boot_bytes // 512
+    boot_prefix = profile in BOOT_PREFIX_PROFILES
+    boot_length = boot_bytes
     if profile == 'pro-emmc':
         # Cmdline partitions and vendor raw offsets are fixed on eMMC.
         if boot_size != target_boot_size or boot_bytes % 512:
             raise ValueError('eMMC boot image must match the cmdline partition')
         root_at = target_root_at
+    elif boot_prefix:
+        if boot_bytes != target_boot_size * 512:
+            raise ValueError('boot image must be the whole %d MiB boot partition' %
+                             (target_boot_size * 512 // MIB))
+        boot_length = min(boot_bytes, (fat_used_bytes(boot, target_boot_size) + MIB - 1) // MIB * MIB)
+        root_at = target_root_at
     else:
         if boot_bytes % 1048576 or not 16 * 1048576 <= boot_bytes <= target_boot_size * 512:
             raise ValueError('SD carrier boot must be MiB-aligned and between 16 and 128 MiB')
         root_at = ((boot_at + boot_size + 2047) // 2048) * 2048
+    if raw and profile not in RAW_PROFILES:
+        raise ValueError('%s images take no raw payloads' % profile)
     root_bytes = Path(rootfs).stat().st_size
     if not 0 < root_bytes <= slot_size * 512:
-        raise ValueError('rootfs is %d bytes; rootfs slot capacity is %d bytes (128 MiB)' %
-                         (root_bytes, slot_size * 512))
+        raise ValueError('rootfs is %d bytes; rootfs slot capacity is %d bytes (%d MiB)' %
+                         (root_bytes, slot_size * 512, slot_size * 512 // MIB))
     rootfstype, root_used = root_image(rootfs)
     assert 4096 <= root_used <= root_bytes
     root_sectors = (root_bytes + 511) // 512
-    payloads = [(Path(boot), boot_at * 512), (Path(rootfs), root_at * 512)]
-    if profile == 'pro-emmc':
-        payloads.extend(raw)
-        image_size = (root_at + root_sectors) * 512
-        table = 'cmdline'
-    else:
-        assert not raw
-        image_size = (root_at + root_sectors) * 512
-        table = 'mbr'
-    ranges = sorted((at, at + path.stat().st_size) for path, at in payloads)
+    payloads = [(Path(boot), boot_at * 512, boot_length), (Path(rootfs), root_at * 512, root_bytes)]
+    raw = [(Path(path), at, Path(path).stat().st_size) for path, at in raw]
+    if disk_id is not None and any(at < 512 or at + size > boot_at * 512 for _, at, size in raw):
+        raise ValueError('raw payloads must lie between the MBR and the boot partition')
+    payloads.extend(raw)
+    image_size = (root_at + root_sectors) * 512
+    table = 'cmdline' if profile == 'pro-emmc' else 'mbr'
+    ranges = sorted((at, at + size) for _, at, size in payloads)
     assert all(left[1] <= right[0] for left, right in zip(ranges, ranges[1:])), 'overlapping payloads'
     assert ranges[-1][1] <= image_size
     with open(output, 'wb') as dest:
@@ -175,20 +233,27 @@ def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False)
             mbr = bytearray(512)
             struct.pack_into('<I', mbr, 440, disk_id)
             for i, (active, kind, start, size) in enumerate([
-                    (0x80, 0x0e if profile == 'pro-sd' else 0x0c, boot_at, boot_size),
+                    (0x80, 0x0e if profile == 'pro-sd' else 0x0c, boot_at,
+                     target_boot_size if boot_prefix else boot_size),
                     (0, 0x83, root_at, root_sectors)]):
                 struct.pack_into('<B3sB3sII', mbr, 446 + 16 * i, active, b'\xfe\xff\xff',
                                  kind, b'\xfe\xff\xff', start, size)
             mbr[510:512] = b'\x55\xaa'
             dest.write(mbr)
-        for path, at in payloads:
+        for path, at, size in payloads:
             dest.seek(at)
             with open(path, 'rb') as source:
-                shutil.copyfileobj(source, dest, 1048576)
+                left = size
+                while left:
+                    block = source.read(min(left, 1048576))
+                    if not block:
+                        raise ValueError('short payload read: %s' % path)
+                    dest.write(block)
+                    left -= len(block)
         dest.flush()
         os.fsync(dest.fileno())
-    for path, at in payloads:
-        assert digest(path) == digest(output, at, path.stat().st_size), 'payload checksum mismatch'
+    for path, at, size in payloads:
+        assert digest(path, size=size) == digest(output, at, size), 'payload checksum mismatch'
     if profile == 'pro-emmc':
         fd = os.open(output, os.O_RDONLY)
         assert os.lseek(fd, 0, os.SEEK_DATA) >= boot_at * 512, 'vendor boot prefix was written'
@@ -204,14 +269,21 @@ def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False)
                     partition_table=table, rootfstype=rootfstype, overlay='shared-upper',
                     first_boot_partitions=4 if table == 'cmdline' else 2, target_partitions=4,
                     rootfs_bytes=root_bytes, rootfs_slot_bytes=slot_size * 512,
-                    rootfs_sha256=digest(rootfs), boot_sha256=digest(boot),
-                    userdata_firstboot='f2fs-preserve-existing-ext4-or-f2fs',
-                    boot_start_sector=boot_at, boot_sectors=boot_size,
+                    rootfs_sha256=digest(rootfs), boot_sha256=digest(boot, size=boot_length),
+                    userdata_firstboot=USERDATA_FIRSTBOOT.get(
+                        profile, 'f2fs-preserve-existing-ext4-or-f2fs'),
+                    boot_start_sector=boot_at,
+                    boot_sectors=target_boot_size if boot_prefix else boot_size,
                     rootfs_a_start_sector=root_at,
                     installed_boot_sectors=target_boot_size,
                     installed_rootfs_a_start_sector=target_root_at,
                     rootfs_b_start_sector=root_b,
-                    userdata_start_sector=data_at, bootloader_firmware='absent' if profile.startswith('pro-') else 'fip-in-fat')
+                    userdata_start_sector=data_at, bootloader_firmware=BOOTLOADER_FIRMWARE[profile])
+    if boot_prefix:
+        manifest.update(boot_prefix_bytes=boot_length, rootfs_b_firstboot='copy-A')
+    for name, at, size in raw:
+        manifest['raw_%s_offset' % name.name.replace('.', '_').replace('-', '_')] = at
+        manifest['raw_%s_sha256' % name.name.replace('.', '_').replace('-', '_')] = digest(name)
     if disk_id:
         manifest['disk_id'] = '%08x' % disk_id
     else:
@@ -225,7 +297,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     for name in ('profile', 'boot', 'rootfs', 'output', 'build-id'):
         parser.add_argument('--' + name, required=True)
-    parser.add_argument('--raw', action='append', default=[], help='FILE@BYTE_OFFSET (eMMC only)')
+    parser.add_argument('--raw', action='append', default=[],
+                        help='FILE@BYTE_OFFSET (eMMC, or before the boot partition on PicoKVM SD)')
     parser.add_argument('--network-policy', action='store_true', help='Rootfs implements installer network policy v1')
     args = parser.parse_args()
     raw = [(Path(pair.rsplit('@', 1)[0]), int(pair.rsplit('@', 1)[1])) for pair in args.raw]
