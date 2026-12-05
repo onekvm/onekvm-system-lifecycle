@@ -97,9 +97,12 @@ def fat_used_bytes(path, sectors):
     """
     with open(path, 'rb') as source:
         bpb = source.read(512)
+        # BPB from offset 11; the media byte at 21 sits between the 16-bit
+        # total sector and FAT size fields.
         sector, per_cluster, reserved, fats, root_entries, total16, fat16 = \
-            struct.unpack_from('<HBHBHxHxH', bpb, 11)
-        total32, fat32 = struct.unpack_from('<I4xI', bpb, 32)
+            struct.unpack_from('<HBHBHHxH', bpb, 11)
+        # FAT32: 32-bit total sectors at 32, FAT size at 36.
+        total32, fat32 = struct.unpack_from('<II', bpb, 32)
         if bpb[510:512] != b'\x55\xaa' or sector != 512 or not per_cluster or not fats:
             raise ValueError('boot image is not a FAT file system')
         total = total16 or total32
