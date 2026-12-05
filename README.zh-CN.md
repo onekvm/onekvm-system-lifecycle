@@ -18,6 +18,9 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 
 机器专用的分区创建、首次启动迁移和硬件健康检查保留在对应机器支持仓库中。
 
+[A/B 槽健康检查](rauc-health/README.md)确认或拒绝当前启动的槽，启动成功后清除
+启动尝试计数。
+
 [临时 USB ADB](adb/README.md) 提供经过明确确认的本地调试，不依赖 Core 或网络。
 服务不随开机启动；调试期间暂停原本运行中的看门狗，清理时恢复。
 
