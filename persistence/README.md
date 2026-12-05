@@ -35,3 +35,6 @@ Run `python3 persistence/test-status.py` from the repository root to verify
 controlled failures and atomic status output without changing device storage.
 `python3 persistence/test-modules.py` runs the script in a temporary tree with
 bash and dash: the per-boot path, module seeding and when it repeats.
+`python3 persistence/test-persistence-modules.py` checks
+`prepare-persistence-modules`, which seeds packaged modules and invalidates the
+depmod cache, without privileged mounts.
