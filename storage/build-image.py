@@ -3,7 +3,7 @@
 
 The firstboot hook turns either SD carrier into the final four-partition layout.
 eMMC uses Linux cmdline partitions, so its bootloader prefix has no MBR.
-Boot-prefix carriers (PicoKVM) already hold the installed boot partition and
+Boot-prefix carriers (NanoKVM Go, PicoKVM) already hold the installed boot partition and
 root A at its installed offset; the image carries only the used part of the
 boot FAT, and firstboot adds slot B and userdata without moving anything.
 """
@@ -28,10 +28,11 @@ TRAILER_VERSION = 1
 
 # Keep the IDs stable: the recovery image installer uses these values without
 # Python.  The profile also captures the board family, not only SD vs eMMC.
-PROFILE_IDS = {'nanokvm': 1, 'pro-sd': 2, 'pro-emmc': 3, 'picokvm-sd': 5}
-MEDIA_IDS = {'nanokvm': 1, 'pro-sd': 1, 'pro-emmc': 2, 'picokvm-sd': 1}
+PROFILE_IDS = {'nanokvm': 1, 'pro-sd': 2, 'pro-emmc': 3, 'go-sd': 4, 'picokvm-sd': 5}
+MEDIA_IDS = {'nanokvm': 1, 'pro-sd': 1, 'pro-emmc': 2, 'go-sd': 1, 'picokvm-sd': 1}
 MACHINE_NAMES = {'nanokvm': 'onekvm-nanokvm', 'pro-sd': 'onekvm-nanokvm-pro',
-                 'pro-emmc': 'onekvm-nanokvm-pro', 'picokvm-sd': 'onekvm-picokvm'}
+                 'pro-emmc': 'onekvm-nanokvm-pro', 'go-sd': 'onekvm-nanokvm-go',
+                 'picokvm-sd': 'onekvm-picokvm'}
 
 def layout(disk_id, boot_at, boot_size, root_at, root_b_gap=0, slot=ROOTFS_SLOT_SECTORS):
     return (disk_id, boot_at, boot_size, root_at, slot,
@@ -53,6 +54,9 @@ LAYOUTS = {
     'nanokvm': layout(0x4f4b564d, 1, 262144, 264192, root_b_gap=2048),
     'pro-sd': layout(0x4f4b5650, 2048, 262144, 264192),
     'pro-emmc': layout(None, PRO_EMMC_BOOT_SECTOR, 262144, PRO_EMMC_ROOT_SECTOR),
+    # The Pro SD offsets. The BootROM and SPL load the SPL, BL31 and U-Boot
+    # from the first FAT, which firstboot therefore never rebuilds.
+    'go-sd': layout(0x4f4b5647, 2048, 262144, 264192),
     # After the MBR, idbloader (sector 64) and U-Boot (sector 16384); 256 MiB slots.
     'picokvm-sd': layout(0x4f4b504b, 32768, 262144, 294912, slot=524288),
 }
@@ -60,14 +64,14 @@ LAYOUTS = {
 # The boot input of these profiles is the installed boot FAT at full size.
 # Only its used prefix is written, root A sits at its installed offset, and
 # firstboot adds slot B and userdata around them.
-BOOT_PREFIX_PROFILES = {'picokvm-sd'}
+BOOT_PREFIX_PROFILES = {'go-sd', 'picokvm-sd'}
 # Raw payloads (FILE@BYTE_OFFSET) each profile takes. SD profiles take them
 # only between the MBR sector and the boot partition.
 RAW_PROFILES = {'pro-emmc', 'picokvm-sd'}
 
 # Manifest values that differ by board.
 BOOTLOADER_FIRMWARE = {'nanokvm': 'fip-in-fat', 'pro-sd': 'absent', 'pro-emmc': 'absent',
-                       'picokvm-sd': 'raw-idbloader-uboot'}
+                       'go-sd': 'spl-atf-uboot-in-fat', 'picokvm-sd': 'raw-idbloader-uboot'}
 USERDATA_FIRSTBOOT = {'picokvm-sd': 'ext4-preserve-existing'}
 
 def digest(path, offset=0, size=None):
