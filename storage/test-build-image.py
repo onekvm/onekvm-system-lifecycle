@@ -3,7 +3,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -19,8 +21,9 @@ def fat32(path, sectors, used_bytes):
     reserved, fat_sectors = 32, (sectors * 4 + 511) // 512
     data = reserved + 2 * fat_sectors
     bpb = bytearray(512)
-    struct.pack_into('<HBHBHxHxH', bpb, 11, 512, 1, reserved, 2, 0, 0, 0)
-    struct.pack_into('<I4xI', bpb, 32, sectors, fat_sectors)
+    # Media descriptor 0xf8 at 21, as mkfs.fat writes it.
+    struct.pack_into('<HBHBHHBH', bpb, 11, 512, 1, reserved, 2, 0, 0, 0xF8, 0)
+    struct.pack_into('<II', bpb, 32, sectors, fat_sectors)
     bpb[510:512] = b'\x55\xaa'
     last = (used_bytes // 512) - data + 1
     with path.open('wb') as dest:
@@ -257,6 +260,21 @@ class ImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'boot FAT has 131072 sectors'):
                 builder.build('picokvm-sd', boot, root, directory / 'image', 'test')
             self.assertFalse((directory / 'image').exists())
+
+    @unittest.skipUnless(shutil.which('mkfs.fat', path=os.environ.get('PATH', '') + ':/usr/sbin:/sbin'),
+                         'needs dosfstools')
+    def test_used_part_of_a_fat32_made_by_mkfs(self):
+        with tempfile.TemporaryDirectory() as work:
+            boot = Path(work) / 'boot'
+            with boot.open('wb') as dest:
+                dest.truncate(CAPACITY)
+            mkfs = shutil.which('mkfs.fat', path=os.environ.get('PATH', '') + ':/usr/sbin:/sbin')
+            subprocess.run([mkfs, '--invariant', '-F', '32', '-h', '2048', str(boot)], check=True,
+                           stdout=subprocess.DEVNULL)
+            # Only the root directory cluster after the reserved sectors and both FATs.
+            used = builder.fat_used_bytes(boot, CAPACITY // 512)
+            self.assertGreater(used, 32 * 512)
+            self.assertLess(used, 3 * MIB)
 
     def test_overflow_and_empty_root_are_rejected_without_output(self):
         for profile in builder.LAYOUTS:
