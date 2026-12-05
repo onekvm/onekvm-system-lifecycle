@@ -26,7 +26,8 @@ checks remain in each machine support repository.
 without Core or network access. Its static service has no boot activation; it
 pauses an active watchdog during debugging and restores it on cleanup.
 
-The OpenEmbedded recipe remains in the `meta-onekvm` layer.
+The OpenEmbedded recipes stay in the `meta-onekvm` layer; they install the
+programs and their systemd units and drop-ins from this repository.
 
 ## License
 

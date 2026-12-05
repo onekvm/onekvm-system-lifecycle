@@ -1,0 +1,128 @@
+#!/bin/sh
+set -eu
+
+slot=
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        rauc.slot=A) slot=A ;;
+        rauc.slot=B) slot=B ;;
+        onekvm.nfsroot=1) slot=dev ;;
+    esac
+done
+[ -n "$slot" ] || { echo "missing rauc.slot" >&2; exit 1; }
+
+storage_root=/mnt/storage/onekvm
+kernel_release=$(uname -r)
+module_root=/usr/lib/modules/$kernel_release
+module_updates=$module_root/updates
+persistent_module_updates=$storage_root/kernel-modules/$slot/$kernel_release/updates
+kernel_magic=
+if [ -f /usr/share/onekvm/kernel-magic ]; then
+    kernel_magic=$(cat /usr/share/onekvm/kernel-magic)
+    kernel_hash=${kernel_magic#sha256:}
+    case "$kernel_hash" in
+        ''|*[!0-9a-f]*) echo 'invalid image kernel magic' >&2; exit 1 ;;
+    esac
+    [ "$kernel_magic" = "sha256:$kernel_hash" ] && [ "${#kernel_hash}" -eq 64 ] || {
+        echo 'invalid image kernel magic' >&2; exit 1;
+    }
+    persistent_module_updates=$storage_root/kernel-modules/$slot/$kernel_release/$kernel_hash/updates
+fi
+opkg_root=/data/pkg-state/slots/$slot/opkg
+baseline=/usr/share/onekvm/opkg-baseline
+immutable_root=/mnt/.rofs
+[ -d "$immutable_root/usr" ] || immutable_root=/rofs
+
+# The boot unit and optional-module services may prepare the same tree at once.
+# Keep the bind and dependency-index snapshot under one lock in RAM.
+umask 077
+runtime_dir=/run/onekvm
+mkdir -p "$runtime_dir"
+exec 9>"$runtime_dir/persistence-modules.lock"
+flock -x 9
+
+# Local IPKS bundles may contain optional kernel modules. Their opkg state is
+# persistent, so their payload must not live only in the root overlay. Keep
+# this bind and depmod before Core starts.
+mkdir -p "$module_updates" "$persistent_module_updates"
+if ! mountpoint -q "$module_updates"; then
+    # The baseline and installed-package database normally list the same modules.
+    # Compare each path once, preserving the existing immutable-source preference.
+    seen_paths='|'
+    for package_list in \
+        "$baseline"/info/onekvm-kernel-module-*.list \
+        "$opkg_root"/info/onekvm-kernel-module-*.list; do
+        [ -f "$package_list" ] || continue
+        if [ -n "$kernel_magic" ] && ! grep -Fxq \
+            "X-OneKVM-Kernel-Magic: $kernel_magic" "${package_list%.list}.control"; then
+            echo "Ignoring module package without matching kernel magic: $package_list" >&2
+            continue
+        fi
+        while read -r installed_path _; do
+            case "$installed_path" in
+                "$module_updates"/*.ko)
+                    case "$seen_paths" in
+                        *"|$installed_path|"*) continue ;;
+                    esac
+                    seen_paths=$seen_paths$installed_path'|'
+                    relative_path=${installed_path#"$module_updates"/}
+                    module_source=$installed_path
+                    if [ -f "$immutable_root$installed_path" ]; then
+                        module_source=$immutable_root$installed_path
+                    fi
+                    [ -f "$module_source" ] || continue
+                    module_destination=$persistent_module_updates/$relative_path
+                    if [ ! -f "$module_destination" ] || ! cmp -s "$module_source" "$module_destination"; then
+                        mkdir -p "$(dirname "$module_destination")"
+                        cp -a "$module_source" "$module_destination"
+                    fi
+                    ;;
+            esac
+        done <"$package_list"
+    done
+    mount --bind "$persistent_module_updates" "$module_updates"
+fi
+
+# An initramfs or the main persistence unit may already have bound updates/.
+# That does not prove the indexes include newly installed modules. Always
+# validate the complete tree, including modules under extra/ and kernel/.
+# Keep the cache beside the indexes: an overlay reset or a different slot must
+# not reuse a cache from another module tree. Include ctime with nanoseconds so
+# replacements preserving size/mtime, removals and package-installed modules
+# outside updates/ also invalidate it. Do not read every module a second time.
+state=$module_root/.onekvm-depmod-state
+inputs=$runtime_dir/.onekvm-depmod-inputs.$$
+temporary=$runtime_dir/.onekvm-depmod-state.$$
+pending=$state.tmp.$$
+trap 'rm -f "$inputs" "$temporary" "$pending"' EXIT
+trap 'exit 1' HUP INT TERM
+{
+    printf 'version=1\nkernel=%s\nslot=%s\n' "$kernel_release" "$slot"
+    printf 'kernel_magic=%s\n' "$kernel_magic"
+    cat /usr/share/onekvm/build-id
+    find "$module_root" -type f \( -name '*.ko' -o -name '*.ko.*' \) \
+        -exec stat -c 'module %n %s %y %z' {} +
+} >"$inputs"
+
+write_state() {
+    cat "$inputs" >"$temporary"
+    find "$module_root" -maxdepth 1 -type f -name 'modules.*' \
+        -exec stat -c 'index %n %s %y %z' {} + >>"$temporary"
+    LC_ALL=C sort -o "$temporary" "$temporary"
+}
+
+write_state
+if [ ! -f "$module_root/modules.dep" ] || \
+   [ ! -f "$module_root/modules.dep.bin" ] || \
+   ! cmp -s "$state" "$temporary"; then
+    depmod -a "$kernel_release"
+    # Retain the pre-depmod module snapshot. A concurrent module replacement
+    # must invalidate the cache next time, even if depmod did not see it.
+    write_state
+    # Compare in RAM, and publish on the index filesystem only after a rebuild.
+    cp "$temporary" "$pending"
+    mv -f "$pending" "$state"
+    echo 'onekvm-persistence-modules: dependency indexes rebuilt'
+else
+    echo 'onekvm-persistence-modules: dependency indexes unchanged'
+fi

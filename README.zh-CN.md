@@ -21,7 +21,7 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 [临时 USB ADB](adb/README.md) 提供经过明确确认的本地调试，不依赖 Core 或网络。
 服务不随开机启动；调试期间暂停原本运行中的看门狗，清理时恢复。
 
-OpenEmbedded 配方仍保留在 `meta-onekvm` layer。
+OpenEmbedded 配方仍保留在 `meta-onekvm` layer，程序及其 systemd 单元和 drop-in 都从本仓库安装。
 
 ## NanoKVM 系统应用部署
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Bind persistent optional OneKVM kernel modules
+DefaultDependencies=no
+After=onekvm-persistence.service onekvm-plugin-update.service
+Conflicts=shutdown.target
+Before=onekvm-pre.target onekvm.service shutdown.target
+ConditionPathIsMountPoint=/mnt/storage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/onekvm/prepare-persistence-modules
+# Early modules-load may have run with the previous slot/package indexes.
+ExecStartPost=/usr/lib/systemd/systemd-modules-load
+RemainAfterExit=yes
+
+[Install]
+WantedBy=onekvm-pre.target
