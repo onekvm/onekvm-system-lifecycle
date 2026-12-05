@@ -1,7 +1,7 @@
 [Unit]
 Description=OneKVM process watchdog
 Documentation=file:///usr/share/doc
-After=dbus.socket onekvm.service
+After=dbus.socket
 Wants=dbus.socket
 ConditionKernelCommandLine=!onekvm.recovery
 ConditionKernelCommandLine=!onekvm.nfsroot=1
@@ -27,4 +27,4 @@ StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=onekvm.target
