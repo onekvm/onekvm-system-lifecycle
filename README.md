@@ -22,11 +22,26 @@ and that reset does not update the dump file.
 Machine-specific partition creation, first-boot migration, and hardware health
 checks remain in each machine support repository.
 
+[Boot success](boot-success/README.md) clears the boot attempt counter after a
+successful start. [A/B slot health](rauc-health/README.md) confirms or rejects
+the booted slot, and on A/B machines the counter waits for it.
+
+[Boot splash](boot-splash/README.md) provides the shared artwork, font and
+systemd boot progress units.
+
+The [storage layout](storage/README.md) describes the boot, slot and userdata
+partitions of every OneKVM machine for firstboot, the running system, Recovery
+and image builds.
+
+[Capture chip initialization](capture-chip-init/README.md) runs the machine's
+capture chip hooks, such as bridge firmware updates, before Core starts.
+
 [Temporary USB ADB](adb/README.md) provides explicitly confirmed local debugging
 without Core or network access. Its static service has no boot activation; it
 pauses an active watchdog during debugging and restores it on cleanup.
 
-The OpenEmbedded recipe remains in the `meta-onekvm` layer.
+The OpenEmbedded recipes stay in the `meta-onekvm` layer; they install the
+programs and their systemd units and drop-ins from this repository.
 
 ## License
 

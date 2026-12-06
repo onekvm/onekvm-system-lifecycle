@@ -18,10 +18,22 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 
 机器专用的分区创建、首次启动迁移和硬件健康检查保留在对应机器支持仓库中。
 
+[启动成功](boot-success/README.md)在正常启动后清除启动尝试计数。
+[A/B 槽健康检查](rauc-health/README.md)确认或拒绝当前启动的槽；A/B 机型上计数要等它
+通过后才清除。
+
+[启动画面](boot-splash/README.md)提供共用的图集、字体和 systemd 启动进度单元。
+
+[存储布局](storage/README.md)描述所有 OneKVM 机型的启动分区、A/B 槽和 userdata
+分区，供首次启动、运行中的系统、Recovery 和镜像构建使用。
+
+[采集芯片初始化](capture-chip-init/README.md)在 Core 启动前运行机型的采集芯片
+hook，例如桥片固件升级。
+
 [临时 USB ADB](adb/README.md) 提供经过明确确认的本地调试，不依赖 Core 或网络。
 服务不随开机启动；调试期间暂停原本运行中的看门狗，清理时恢复。
 
-OpenEmbedded 配方仍保留在 `meta-onekvm` layer。
+OpenEmbedded 配方仍保留在 `meta-onekvm` layer，程序及其 systemd 单元和 drop-in 都从本仓库安装。
 
 ## NanoKVM 系统应用部署
 

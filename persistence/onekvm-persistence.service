@@ -1,8 +1,10 @@
 [Unit]
 Description=Prepare OneKVM persistent storage
+DefaultDependencies=no
 After=local-fs.target
-Before=onekvm.service
-RequiresMountsFor=/mnt/storage
+Before=onekvm-pre.target onekvm.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsMountPoint=/mnt/storage
 
 [Service]
 Type=oneshot
@@ -10,4 +12,4 @@ ExecStart=/usr/libexec/onekvm/prepare-persistence
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=onekvm-pre.target

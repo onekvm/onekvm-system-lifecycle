@@ -1,6 +1,7 @@
 """File-root tests for the deployment state machine and archive validation."""
 
 from importlib.machinery import SourceFileLoader
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -59,6 +60,19 @@ def ipk(directory, name, version, contents, depends="", architecture="all"):
             if len(data) % 2:
                 output.write(b"\n")
     return file
+
+
+class SlotRootFormatTests(unittest.TestCase):
+    def test_only_supported_slot_roots_are_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "slot.img"
+            image.write_bytes(b"hsqs")
+            self.assertEqual(deploy.slot_root_fstype(image), "squashfs")
+            image.write_bytes(bytes(1024) + b"\xe2\xe1\xf5\xe0")
+            self.assertEqual(deploy.slot_root_fstype(image), "erofs")
+            image.write_bytes(bytes(1024) + b"\x10\x20\xf5\xf2")
+            with self.assertRaisesRegex(mf.Invalid, "neither SquashFS nor EROFS"):
+                deploy.slot_root_fstype(image)
 
 
 class PowerLost(BaseException):
@@ -256,6 +270,47 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(extra.read_text(), "user asset")
         self.assertEqual(len(list(self.worker.directory.glob("override-*/paths.json"))), 1)
 
+    def test_config_writer_blocks_switch_until_retry(self):
+        config = write(self.root, "etc/onekvm/config.json", '{"users":["current"]}')
+        lock = write(self.root, "etc/onekvm/config.lock", "")
+        lock.chmod(0o600)
+        hook = write(self.root, "usr/libexec/onekvm/check-deployment-config", "#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        real_preflight = deploy.Deployment.config_preflight.__get__(self.worker)
+        with patch.object(self.worker, "config_preflight", real_preflight):
+            with lock.open("r+") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(mf.Invalid, "being written; retry"):
+                    self.worker.switch(self.new)
+                self.assertEqual(self.worker.stop_count, 0)
+                self.assertFalse(self.worker.pending.exists())
+                self.assertEqual(self.worker.state()["current"], self.old)
+            self.assertEqual(self.worker.switch(self.new), self.new)
+        self.assertEqual(config.read_text(), '{"users":["current"]}')
+
+    def test_configuration_change_after_preflight_stops_switch(self):
+        path = write(self.root, "etc/onekvm/config.json", '{"users":["first"]}')
+        lock = write(self.root, "etc/onekvm/config.lock", "")
+        lock.chmod(0o600)
+        hook = write(self.root, "usr/libexec/onekvm/check-deployment-config", "#!/bin/sh\nexit 0\n")
+        hook.chmod(0o700)
+        stop_core = self.worker.stop
+
+        def concurrent_edit():
+            stop_core()
+            path.write_text('{"users":["latest"]}')
+
+        real_preflight = deploy.Deployment.config_preflight.__get__(self.worker)
+        with patch.object(self.worker, "config_preflight", real_preflight), \
+             patch.object(self.worker, "stop", concurrent_edit), \
+             patch.object(self.worker, "apply", wraps=self.worker.apply) as apply:
+            with self.assertRaisesRegex(mf.Invalid, "configuration changed after preflight"):
+                self.worker.switch(self.new)
+            self.assertEqual([call.args[0] for call in apply.call_args_list], [self.old])
+        self.assertEqual(path.read_text(), '{"users":["latest"]}')
+        self.assertEqual(self.worker.state()["current"], self.old)
+        self.assertFalse(self.worker.pending.exists())
+
     def test_reject_wrong_hash_required_versions_and_protected_paths(self):
         bad = json.loads(json.dumps(self.new_manif))
         bad["packages"]["onekvm-cli"]["sha256"] = "0" * 64
@@ -274,6 +329,73 @@ class DeploymentTests(unittest.TestCase):
         self.worker.switch(self.old, detach=True)
         self.assertIsNone(self.worker.state())
         self.assertFalse(self.worker.guard.exists())
+        self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
+
+    def test_handoff_without_core_restores_both_slot_databases(self):
+        self.worker.switch(self.new)
+        other = self.worker.slot_database("B")
+        shutil.copytree(self.status, other)
+        plugin = "Package: third-party\nVersion: 3\nArchitecture: all\nStatus: install user installed\n\n"
+        write(other, "status", (other / "status").read_text() + plugin)
+        write(other, "info/third-party.list", "/usr/bin/plugin\n")
+        write(self.root, "usr/bin/plugin", "third-party")
+        config = write(self.storage, "onekvm/config/config.json", '{"users":[],"keys":[]}')
+        with patch.object(self.worker, "health", side_effect=AssertionError("Core unavailable")), \
+             patch.object(self.worker, "config_preflight", side_effect=AssertionError("no checker")):
+            self.worker.handoff_to("B", self.lower, "one")
+            self.worker.handoff_to("B", self.lower, "one")
+        self.assertIsNone(self.worker.state())
+        self.assertFalse(self.worker.guard.exists())
+        self.assertFalse((self.root / "usr/libexec/onekvm/new-helper").exists())
+        for db in (self.status, other):
+            self.assertEqual(mf.database(db / "status")["onekvm-core"][0]["Version"], "1")
+        self.assertIn(plugin, (other / "status").read_text())
+        self.assertEqual((self.root / "usr/bin/plugin").read_text(), "third-party")
+        self.assertEqual(config.read_text(), '{"users":[],"keys":[]}')
+
+    def test_power_cut_in_cross_image_handoff_restores_source_before_retry(self):
+        source_only = "usr/bin/source-only"
+        write(self.lower, source_only, "source only")
+        write(self.root, source_only, "source only")
+        listing = self.database / "info/onekvm-core.list"
+        write(self.database, "info/onekvm-core.list", listing.read_text() + f"/{source_only}\n")
+        target = self.root / "other"
+        shutil.copytree(self.lower, target)
+        (target / source_only).unlink()
+        write(target, "usr/share/onekvm/build-id", "two")
+        target_list = mf.image_database(target) / "info/onekvm-core.list"
+        target_list.write_text(target_list.read_text().replace(f"/{source_only}\n", ""))
+        apply = self.worker.write_path
+
+        def interrupt(path, descriptor, source, nonce):
+            apply(path, descriptor, source, nonce)
+            if path == "/" + source_only and descriptor is None:
+                raise PowerLost()
+
+        with patch.object(self.worker, "write_path", side_effect=interrupt), self.assertRaises(PowerLost):
+            self.worker.handoff_to("B", target, "two")
+        self.assertTrue(self.worker.handoff.exists())
+        self.assertFalse((self.root / source_only).exists())
+        self.worker.recover_handoff()
+        self.assertFalse(self.worker.handoff.exists())
+        self.assertEqual((self.root / source_only).read_text(), "source only")
+        self.worker.handoff_to("B", target, "two")
+        self.worker.handoff_to("A", None, "one")
+        self.assertTrue(self.worker.handoff.exists())
+        self.assertEqual((self.root / source_only).read_text(), "source only")
+        self.worker.handoff_to("B", target, "two")
+        self.assertFalse((self.root / source_only).exists())
+
+    def test_interrupted_application_trial_can_handoff_without_restarting_core(self):
+        self.worker.fail = "power"
+        with self.assertRaises(PowerLost):
+            self.worker.switch(self.new)
+        trial = self.worker.state()["pending"]
+        temporary = write(self.root, f"usr/bin/.onekvm-server.onekvm-{trial['nonce']}", "partial")
+        with patch.object(self.worker, "start", side_effect=AssertionError("Core unavailable")):
+            self.worker.handoff_to("B", self.lower, "one")
+        self.assertFalse(self.worker.pending.exists())
+        self.assertFalse(temporary.exists())
         self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
 
 
