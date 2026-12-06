@@ -144,3 +144,76 @@ PATH=$saved_path
 [ "$storage_media:$storage_geometry" = nanokvm:nanokvm-legacy-32m ]
 [ ! -e "$work/cat-calls" ]
 echo 'storage checks read files without starting processes'
+
+# Use regular files in place of block nodes. Probe their real MBR and root
+# headers with the same code as the marker tool.
+sed 's/\[ -b "\$disk" \]/[ -f "$disk" ]/; s/\[ -b "\$root_a" \]/[ -f "$root_a" ]/' \
+    "$root/storage-layout.sh" >"$work/layout-fixture.sh"
+. "$work/layout-fixture.sh"
+export ONEKVM_DT_COMPATIBLE_FILE=$work/compatible
+printf 'rauc.slot=A\n' >"$ONEKVM_CMDLINE_FILE"
+mkdir -p "$ONEKVM_STORAGE_SYSFS/mmcblk1/device"
+printf 'SD\n' >"$ONEKVM_STORAGE_SYSFS/mmcblk1/device/type"
+partition() {
+    part=$ONEKVM_STORAGE_SYSFS/mmcblk1p$1
+    mkdir -p "$part"
+    printf '%s\n' "$1" >"$part/partition"
+    printf '%s\n' "$2" >"$part/start"
+    printf '%s\n' "$3" >"$part/size"
+}
+write_at() { printf "$2" | dd of="$1" bs=1 seek="$3" conv=notrunc status=none; }
+reject_prefix() {
+    if onekvm_storage_validate_boot_prefix 2>/dev/null; then
+        echo "accepted invalid boot prefix ($storage_media): $*" >&2; exit 1
+    fi
+}
+for media in go-sd picokvm-sd; do
+    case "$media" in
+        go-sd) printf 'sipeed,nanokvm-go\000' >"$ONEKVM_DT_COMPATIBLE_FILE"; id='\107\126\113\117' ;;
+        picokvm-sd) printf 'luckfox,pico-kvm\000' >"$ONEKVM_DT_COMPATIBLE_FILE"; id='\113\120\113\117' ;;
+    esac
+    onekvm_storage_select
+    disk=$work/disk; root_a=$work/root-a
+    rm -f "$root_a"
+    truncate -s 512 "$disk"
+    truncate -s 4096 "$root_a"
+    write_at "$disk" "$id" 440
+    write_at "$disk" '\014' 450
+    write_at "$disk" '\203' 466
+    partition 1 "$loader_start" "$loader_size"
+    rm -rf "$ONEKVM_STORAGE_SYSFS/mmcblk1p2" "$ONEKVM_STORAGE_SYSFS/mmcblk1p3" "$ONEKVM_STORAGE_SYSFS/mmcblk1p4"
+    reject_prefix 'missing p2'
+    partition 2 "$root_a_start" 200000
+    write_at "$root_a" 'hsqs' 0
+    onekvm_storage_validate_boot_prefix
+    write_at "$root_a" '\000\000\000\000' 0
+    reject_prefix 'unknown root filesystem'
+    write_at "$root_a" '\342\341\365\340' 1024
+    onekvm_storage_validate_boot_prefix
+
+    write_at "$disk" '\007' 466
+    reject_prefix 'wrong p2 type'
+    write_at "$disk" '\203' 466
+    printf '3\n' >"$ONEKVM_STORAGE_SYSFS/mmcblk1p2/partition"
+    reject_prefix 'wrong p2 number'
+    partition 2 "$((root_a_start + 1))" 200000
+    reject_prefix 'moved p2'
+    partition 2 "$root_a_start" 0
+    reject_prefix 'empty p2'
+    partition 2 "$root_a_start" "$((root_slot_size + 1))"
+    reject_prefix 'oversized p2'
+    partition 2 "$root_a_start" "$root_slot_size"
+    write_at "$disk" 'NOPE' 440
+    reject_prefix 'wrong disk ID'
+    write_at "$disk" "$id" 440
+    partition 1 "$((loader_start + 1))" "$loader_size"
+    reject_prefix 'moved p1'
+    partition 1 "$loader_start" "$loader_size"
+    partition 3 "$root_b_start" "$root_slot_size"
+    reject_prefix 'partial A/B layout'
+    partition 4 "$userdata_start" 65536
+    onekvm_storage_validate
+    partition 2 "$root_a_start" 200000
+    if onekvm_storage_validate; then echo 'compact root accepted in A/B layout' >&2; exit 1; fi
+done
+echo 'boot-prefix and installed layout validation tests passed'

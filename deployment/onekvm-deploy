@@ -503,9 +503,7 @@ class Deployment:
             # The previous handoff already booted another image. Its initramfs
             # retired image-owned overrides before this userspace started.
             self.recover_handoff()
-            plan = None
-            if not self.guard.exists():
-                return
+            return
         if slot == self.slot:
             if plan:
                 # RAUC can select the running slot while it marks a previous

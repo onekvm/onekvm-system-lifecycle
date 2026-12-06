@@ -398,6 +398,21 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse(temporary.exists())
         self.assertEqual((self.root / "usr/bin/onekvm-server").read_text(), "onekvm-core old")
 
+    def test_stale_handoff_retires_guard_without_preparing_another_slot(self):
+        self.worker.switch(self.new)
+        plan = self.worker.handoff_plan(self.worker.slot_database("B"))
+        plan["boot"] = dict(self.worker.boot, build_id="previous-image")
+        deploy.save(self.worker.handoff, mf.encoded(plan))
+        self.assertTrue(self.worker.guard.exists())
+        with patch.object(self.worker, "restore_handoff_source",
+                          side_effect=AssertionError("stale source must not be restored")), \
+             patch.object(self.worker, "handoff_plan",
+                          side_effect=AssertionError("no new deployment handoff needed")):
+            self.worker.handoff_to("B", None, "two")
+        self.assertFalse(self.worker.handoff.exists())
+        self.assertFalse(self.worker.guard.exists())
+        self.assertIsNone(self.worker.state())
+
 
 if __name__ == "__main__":
     unittest.main()
