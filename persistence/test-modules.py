@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,7 @@ class PersistenceTests(unittest.TestCase):
         self.log = root / 'commands.jsonl'
 
         source = SCRIPT.read_text()
-        for old, new in [
+        replacements = {old: str(new) for old, new in [
             ('/proc/cmdline', root / 'cmdline'),
             ('/proc/sys/kernel/osrelease', root / 'osrelease'),
             ('/usr/share/onekvm', self.share),
@@ -65,9 +66,13 @@ class PersistenceTests(unittest.TestCase):
             ('immutable_root=/rofs', f'immutable_root={self.immutable}'),
             ('/.onekvm-image-build-id', root / 'image-build-id'),
             ('/.onekvm-kernel-magic', root / 'image-kernel-magic'),
-        ]:
+        ]}
+        for old in replacements:
             self.assertIn(old, source)
-            source = source.replace(old, str(new))
+        # Replace in one pass: a temporary root under one of these prefixes,
+        # such as TMPDIR=/var/tmp/..., must not be rewritten a second time.
+        pattern = re.compile('|'.join(map(re.escape, sorted(replacements, key=len, reverse=True))))
+        source = pattern.sub(lambda match: replacements[match.group()], source)
         self.script = root / 'prepare-persistence'
         self.script.write_text(source)
 
