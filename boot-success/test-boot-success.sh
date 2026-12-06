@@ -37,7 +37,8 @@ timer_dropin=$root/rauc-health/onekvm-boot-success.timer.d/50-rauc-health.conf
 # first, then ExecStart=.
 run_service() {
     for unit in "$@"; do
-        sed -n 's/^ExecStartPre=//p' "$unit"
+        sed -n 's/^ExecStartPre=//p' "$unit" |
+            sed "s|^/usr/bin/systemctl |$work/bin/systemctl |"
     done >"$work/pre"
     while read -r command; do
         sh -c "$command" || return 1
@@ -88,6 +89,7 @@ has "$timer" 'ConditionKernelCommandLine=!onekvm_recovery'
 # NFS roots never count as a good SD boot.
 has "$timer" 'ConditionKernelCommandLine=!onekvm.nfsroot=1'
 has "$service" 'ExecStart=/usr/libexec/onekvm/clear-boot-retry'
+has "$service_dropin" 'ExecStartPre=/usr/bin/systemctl is-active --quiet onekvm-rauc-health.service'
 # The common units work without RAUC.
 lacks "$timer" rauc
 lacks "$service" rauc
