@@ -30,6 +30,9 @@ The [storage layout](storage/README.md) describes the boot, slot and userdata
 partitions of every OneKVM machine for firstboot, the running system, Recovery
 and image builds.
 
+[Capture chip initialization](capture-chip-init/README.md) runs the machine's
+capture chip hooks, such as bridge firmware updates, before Core starts.
+
 [Temporary USB ADB](adb/README.md) provides explicitly confirmed local debugging
 without Core or network access. Its static service has no boot activation; it
 pauses an active watchdog during debugging and restores it on cleanup.

@@ -1,0 +1,20 @@
+[Unit]
+Description=Initialize OneKVM capture chip
+After=local-fs.target onekvm-persistence.service onekvm-machine-nanokvm-detect.service
+Before=onekvm-video-soph-mmf-modules.service onekvm.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+# Package installation may request a service restart during an active stream.
+# Defer chip access until Core next starts with the capture bus released.
+# A later transaction (for example D-Bus activation of a unit bound to Core)
+# re-queues this unit after a failure; Core is then still "activating". The
+# check looks for the Core process: asking systemctl here waits for PID 1,
+# which is busy starting units at boot.
+ExecCondition=/usr/libexec/onekvm/onekvm-capture-chip-init --condition
+ExecStart=/usr/libexec/onekvm/onekvm-capture-chip-init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=onekvm.service
