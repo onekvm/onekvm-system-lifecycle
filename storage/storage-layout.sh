@@ -132,6 +132,9 @@ onekvm_storage_select() {
     root_b_gap=0
     # File system that factory reset creates on userdata.
     userdata_fs=f2fs
+    # Bytes 440-443 of the MBR, required where the command line names no
+    # root PARTUUID (NanoKVM Go and PicoKVM pass only rauc.slot).
+    storage_disk_id=
     case "$storage_media" in
         nanokvm)
             loader_start=1; loader_size=262144; root_a_start=264192
@@ -145,6 +148,7 @@ onekvm_storage_select() {
         go-sd)
             # Same offsets as the Pro SD card.
             loader_start=2048; loader_size=262144; root_a_start=264192
+            storage_disk_id=47564b4f
             userdata_uuid=4f4b5647-0000-4000-8000-000000000004
             storage_compatible='OneKVM NanoKVM Go' ;;
         picokvm-sd)
@@ -153,6 +157,7 @@ onekvm_storage_select() {
             loader_start=32768; loader_size=262144; root_a_start=294912
             root_slot_size=524288
             userdata_fs=ext4
+            storage_disk_id=4b504b4f
             userdata_uuid=4f4b504b-0000-4000-8000-000000000004
             storage_compatible='OneKVM PicoKVM' ;;
         pro-emmc)
@@ -171,13 +176,6 @@ onekvm_storage_validate() {
     [ -b "$disk" ] || return 1
     onekvm_read_line storage_kind "/sys/class/block/$disk_name/device/type" || return 1
     case "$storage_media:$storage_kind" in nanokvm:SD|pro-sd:SD|go-sd:SD|picokvm-sd:SD|pro-emmc:MMC) ;; *) return 1 ;; esac
-    # The Go and PicoKVM have no root PARTUUID on their command line: require
-    # the image's disk ID.
-    case "$storage_media" in
-        go-sd) storage_disk_id=47564b4f ;;
-        picokvm-sd) storage_disk_id=4b504b4f ;;
-        *) storage_disk_id= ;;
-    esac
     if [ -n "$storage_disk_id" ]; then
         [ "$(hexdump -v -s 440 -n 4 -e '1/1 "%02x"' "$disk" 2>/dev/null)" = "$storage_disk_id" ] || return 1
     fi

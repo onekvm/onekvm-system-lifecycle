@@ -22,8 +22,9 @@ and that reset does not update the dump file.
 Machine-specific partition creation, first-boot migration, and hardware health
 checks remain in each machine support repository.
 
-[A/B slot health](rauc-health/README.md) confirms or rejects the booted slot
-and clears the boot attempt counter after a successful start.
+[Boot success](boot-success/README.md) clears the boot attempt counter after a
+successful start. [A/B slot health](rauc-health/README.md) confirms or rejects
+the booted slot, and on A/B machines the counter waits for it.
 
 The [storage layout](storage/README.md) describes the boot, slot and userdata
 partitions of every OneKVM machine for firstboot, the running system, Recovery

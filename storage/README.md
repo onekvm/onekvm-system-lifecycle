@@ -27,8 +27,30 @@ mounts the boot FAT on `/boot`. It does not run on NFS roots.
 `build-image.py` assembles the compact SD carrier images and the eMMC image at
 build time. Firstboot later turns an SD carrier into the full four-partition
 layout. The Pro eMMC image uses kernel command-line partitions and keeps the
-vendor bootloader prefix and raw A/B boot ranges. Every image ends with a
-512-byte trailer holding its profile and SHA-256; check it before choosing an SD
-or eMMC writer.
+vendor bootloader prefix and raw A/B boot ranges. The NanoKVM Go and PicoKVM
+images already have the installed boot partition and root A at its installed
+offset, but hold only the used part of the boot FAT; the PicoKVM loaders sit
+between the MBR and the boot partition. Their firstboot adds slot B and userdata
+without moving either, using `carrier-expand.sh`. Every
+image ends with a 512-byte trailer holding its profile and SHA-256; check it
+before choosing an SD or eMMC writer.
 
-Run `sh test-storage-layout.sh` and `python3 test-build-image.py` after a change.
+| Profile | Trailer ID | Machine |
+| --- | --- | --- |
+| `nanokvm` | 1 | `onekvm-nanokvm` |
+| `pro-sd` | 2 | `onekvm-nanokvm-pro` |
+| `pro-emmc` | 3 | `onekvm-nanokvm-pro` |
+| `go-sd` | 4 | `onekvm-nanokvm-go` |
+| `picokvm-sd` | 5 | `onekvm-picokvm` |
+
+`carrier-expand.sh` is that firstboot step for the NanoKVM Go and PicoKVM
+images. It grows p2 to its slot and adds root B and userdata in one partition
+table write, without wiping any signature, so userdata kept at its offset
+survives a rewrite of the card. It then copies root A to root B and compares
+both copies read back from the card. It only reads root A and the boot
+partition, so every step can run again after a power loss. Board init scripts
+source it after `storage-layout.sh`; it needs only BusyBox `hexdump`, `dd`,
+`sed` and `sha256sum`, and util-linux `sfdisk` and `partx`.
+
+Run `sh test-storage-layout.sh`, `python3 test-build-image.py` and
+`python3 test-carrier-expand.py` after a change.

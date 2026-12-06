@@ -1,8 +1,7 @@
 [Unit]
 Description=Clear OneKVM boot attempts after two minutes of normal operation
 DefaultDependencies=no
-Requires=onekvm-rauc-health.service
-After=multi-user.target onekvm-rauc-health.service
+After=multi-user.target
 Before=shutdown.target
 Conflicts=shutdown.target
 ConditionPathIsMountPoint=/boot
