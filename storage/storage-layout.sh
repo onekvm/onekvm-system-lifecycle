@@ -172,32 +172,57 @@ onekvm_storage_select() {
     root_slot_bytes=$((root_slot_size * 512))
 }
 
-onekvm_storage_validate() {
+onekvm_storage_validate_disk() {
+    storage_sysfs=${ONEKVM_STORAGE_SYSFS:-/sys/class/block}
     [ -b "$disk" ] || return 1
-    onekvm_read_line storage_kind "/sys/class/block/$disk_name/device/type" || return 1
+    onekvm_read_line storage_kind "$storage_sysfs/$disk_name/device/type" || return 1
     case "$storage_media:$storage_kind" in nanokvm:SD|pro-sd:SD|go-sd:SD|picokvm-sd:SD|pro-emmc:MMC) ;; *) return 1 ;; esac
     if [ -n "$storage_disk_id" ]; then
         [ "$(hexdump -v -s 440 -n 4 -e '1/1 "%02x"' "$disk" 2>/dev/null)" = "$storage_disk_id" ] || return 1
     fi
-    for storage_number in 1 2 3 4; do
-        storage_sys=/sys/class/block/${disk_name}p${storage_number}
-        onekvm_read_line storage_partition "$storage_sys/partition" || return 1
-        [ "$storage_partition" = "$storage_number" ] || return 1
-        onekvm_read_line storage_start "$storage_sys/start" || return 1
+}
+
+onekvm_storage_validate_partition() {
+    storage_sys=$storage_sysfs/${disk_name}p$1
+    onekvm_read_line storage_partition "$storage_sys/partition" &&
+        [ "$storage_partition" = "$1" ] &&
+        onekvm_read_line storage_start "$storage_sys/start" &&
+        [ "$storage_start" = "$2" ] &&
         onekvm_read_line storage_size "$storage_sys/size" || return 1
-        case "$storage_number" in
-            1) [ "$storage_start:$storage_size" = "$loader_start:$loader_size" ] || return 1 ;;
-            2) [ "$storage_start:$storage_size" = "$root_a_start:$root_slot_size" ] || return 1 ;;
-            3) [ "$storage_start:$storage_size" = "$root_b_start:$root_slot_size" ] || return 1 ;;
-            4) [ "$storage_start" = "$userdata_start" ] && [ "$storage_size" -ge 65536 ] || return 1 ;;
-        esac
-    done
+    case "$storage_size" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$storage_size" -ge "$3" ] && { [ "$#" -eq 3 ] || [ "$storage_size" -le "$4" ]; }
+}
+
+onekvm_storage_validate_boot_partitions() {
+    onekvm_storage_validate_partition 1 "$loader_start" "$loader_size" "$loader_size" &&
+        onekvm_storage_validate_partition 2 "$root_a_start" "$1" "$root_slot_size"
+}
+
+onekvm_storage_validate() {
+    onekvm_storage_validate_disk && onekvm_storage_validate_boot_partitions "$root_slot_size" &&
+        onekvm_storage_validate_partition 3 "$root_b_start" "$root_slot_size" "$root_slot_size" &&
+        onekvm_storage_validate_partition 4 "$userdata_start" 65536 || return 1
     if [ "$storage_media" = pro-emmc ]; then
         for storage_pair in '1 pro-boot' '2 pro-rootfs-a' '3 pro-rootfs-b' '4 pro-userdata'; do
             set -- $storage_pair
-            grep -qx "PARTNAME=$2" "/sys/class/block/${disk_name}p$1/uevent" || return 1
+            grep -qx "PARTNAME=$2" "$storage_sysfs/${disk_name}p$1/uevent" || return 1
         done
     fi
+}
+
+# Go and PicoKVM release images contain only p1 and root A at their installed
+# offsets. Root A holds the used image, then firstboot expands it to a slot.
+onekvm_storage_validate_boot_prefix() {
+    case "$storage_media" in go-sd|picokvm-sd) ;; *) return 1 ;; esac
+    onekvm_storage_validate_disk || return 1
+    [ ! -e "$storage_sysfs/${disk_name}p3" ] && [ ! -e "$storage_sysfs/${disk_name}p4" ] &&
+        onekvm_storage_validate_boot_partitions 8 && [ -b "$root_a" ] || return 1
+    case "$(hexdump -v -s 450 -n 1 -e '1/1 "%02x"' "$disk" 2>/dev/null)" in
+        0b|0c|0e) ;; *) return 1 ;;
+    esac
+    [ "$(hexdump -v -s 466 -n 1 -e '1/1 "%02x"' "$disk" 2>/dev/null)" = 83 ] || return 1
+    [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$root_a" 2>/dev/null)" = 68737173 ] ||
+        [ "$(hexdump -v -s 1024 -n 4 -e '1/1 "%02x"' "$root_a" 2>/dev/null)" = e2e1f5e0 ]
 }
 
 onekvm_storage_links() {
