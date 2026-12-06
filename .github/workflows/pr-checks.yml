@@ -1,0 +1,52 @@
+name: System lifecycle checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lifecycle-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential python3 busybox bsdextrautils fdisk curl pkg-config libsystemd-dev \
+            squashfs-tools erofs-utils dosfstools mtools
+      - name: Test storage
+        run: |
+          sh storage/test-storage-layout.sh
+          python3 storage/test-build-image.py
+          python3 storage/test-carrier-expand.py
+      - name: Test deployment
+        run: |
+          python3 deployment/test_deployment.py
+          echo '::notice::Release fixture check requires a mounted overlay and matching built NanoKVM packages and manifests. This job has no release fixture.'
+      - name: Test boot services
+        run: |
+          sh boot-success/test-boot-success.sh
+          sh capture-chip-init/test-capture-chip-init.sh
+          sh boot-splash/test-boot-progress.sh
+      - name: Test persistence
+        run: |
+          python3 persistence/test-status.py
+          python3 persistence/test-modules.py
+          python3 persistence/test-persistence-modules.py
+      - name: Test watchdog deadlines
+        run: |
+          cc -O2 -Wall -Wextra $(pkg-config --cflags libsystemd) watchdog/test-deadlines.c \
+            -o "$RUNNER_TEMP/watchdog-deadlines" $(pkg-config --libs libsystemd)
+          "$RUNNER_TEMP/watchdog-deadlines"
