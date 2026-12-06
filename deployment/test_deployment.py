@@ -62,6 +62,19 @@ def ipk(directory, name, version, contents, depends="", architecture="all"):
     return file
 
 
+class SlotRootFormatTests(unittest.TestCase):
+    def test_only_supported_slot_roots_are_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "slot.img"
+            image.write_bytes(b"hsqs")
+            self.assertEqual(deploy.slot_root_fstype(image), "squashfs")
+            image.write_bytes(bytes(1024) + b"\xe2\xe1\xf5\xe0")
+            self.assertEqual(deploy.slot_root_fstype(image), "erofs")
+            image.write_bytes(bytes(1024) + b"\x10\x20\xf5\xf2")
+            with self.assertRaisesRegex(mf.Invalid, "neither SquashFS nor EROFS"):
+                deploy.slot_root_fstype(image)
+
+
 class PowerLost(BaseException):
     pass
 

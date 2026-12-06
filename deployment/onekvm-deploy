@@ -44,6 +44,17 @@ def run(*command, timeout=35, check=True):
     return result
 
 
+def slot_root_fstype(device):
+    with device.open("rb") as image:
+        if image.read(4) == b"hsqs":
+            return "squashfs"
+        # The little-endian EROFS superblock magic is at byte 1024.
+        image.seek(1024)
+        if image.read(4) == b"\xe2\xe1\xf5\xe0":
+            return "erofs"
+    raise Invalid(f"{device} is neither SquashFS nor EROFS")
+
+
 def sync_dir(path):
     with contextlib.ExitStack() as stack:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
@@ -820,7 +831,7 @@ def main():
         # The bootchooser retains the manager and opkg locks through its uEnv commit.
         with tempfile.TemporaryDirectory(dir="/run/onekvm") as target:
             if options.slot != deployment.slot:
-                run("mount", "-t", "squashfs", "-o", "ro", str(options.device), target)
+                run("mount", "-t", slot_root_fstype(options.device), "-o", "ro", str(options.device), target)
                 try:
                     deployment.handoff_to(options.slot, Path(target), options.build)
                 finally:

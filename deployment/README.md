@@ -4,7 +4,7 @@
 
 ## 生成和采用
 
-将已验证的发布 SquashFS 只读挂载到 `BASE`，或用能保留原权限位的方式解包到该目录。普通用户直接运行 `unsquashfs` 会去除 setuid 和 setgid 位，生成的清单将无法通过设备核对。收集组合使用的确切 IPK，直接使用镜像内版本的成员由清单从 `BASE` 读取。标准发行和调试包使用同样的命令。在发行来源核对清单和包，再将它们交给设备上的 root。
+将已验证的发布 SquashFS 或 EROFS 根镜像只读挂载到 `BASE`，或用能保留原权限位的方式解包到该目录。普通用户直接运行 `unsquashfs` 会去除 setuid 和 setgid 位，生成的清单将无法通过设备核对。收集组合使用的确切 IPK，直接使用镜像内版本的成员由清单从 `BASE` 读取。标准发行和调试包使用同样的命令。在发行来源核对清单和包，再将它们交给设备上的 root。
 
 ```sh
 ./onekvm-system-lifecycle/deployment/onekvm-deploy manifest \
