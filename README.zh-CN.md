@@ -22,6 +22,8 @@ DesignWare 上限，避免内核代喂）。`systemctl stop` 会 magic-close。
 [A/B 槽健康检查](rauc-health/README.md)确认或拒绝当前启动的槽；A/B 机型上计数要等它
 通过后才清除。
 
+[启动画面](boot-splash/README.md)提供共用的图集、字体和 systemd 启动进度单元。
+
 [存储布局](storage/README.md)描述所有 OneKVM 机型的启动分区、A/B 槽和 userdata
 分区，供首次启动、运行中的系统、Recovery 和镜像构建使用。
 

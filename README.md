@@ -26,6 +26,9 @@ checks remain in each machine support repository.
 successful start. [A/B slot health](rauc-health/README.md) confirms or rejects
 the booted slot, and on A/B machines the counter waits for it.
 
+[Boot splash](boot-splash/README.md) provides the shared artwork, font and
+systemd boot progress units.
+
 The [storage layout](storage/README.md) describes the boot, slot and userdata
 partitions of every OneKVM machine for firstboot, the running system, Recovery
 and image builds.
