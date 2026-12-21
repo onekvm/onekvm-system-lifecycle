@@ -125,10 +125,17 @@ onekvm_carrier_root_bytes() {
 onekvm_carrier_copy_root_b() {
     onekvm_carrier_state
     [ "$carrier_state" = installed ] || return 1
-    carrier_bytes=$(onekvm_carrier_root_bytes "$root_a") || return 1
+    # PicoKVM calls us from a chroot, so init passes the boot descriptor's
+    # complete byte count across that boundary. Never infer it from padding.
+    if [ -n "${ONEKVM_VERITY_BYTES+x}" ]; then
+        carrier_bytes=$ONEKVM_VERITY_BYTES
+    else
+        carrier_bytes=$(onekvm_carrier_root_bytes "$root_a") || return 1
+    fi
     case "$carrier_bytes" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$carrier_bytes" -ge 4096 ] && [ "$carrier_bytes" -le "$((root_slot_size * 512))" ] || return 1
     carrier_blocks=$(((carrier_bytes + 1048575) / 1048576))
-    [ "$carrier_bytes" -ge 4096 ] && [ "$((carrier_blocks * 2048))" -le "$root_slot_size" ] || return 1
+    [ "$((carrier_blocks * 2048))" -le "$root_slot_size" ] || return 1
     dd if="$root_a" of="$root_b" bs=1048576 count="$carrier_blocks" 2>/dev/null || return 1
     sync
     echo 3 >"${ONEKVM_DROP_CACHES:-/proc/sys/vm/drop_caches}" || return 1

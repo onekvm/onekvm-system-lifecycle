@@ -77,6 +77,22 @@ class ImageTests(unittest.TestCase):
                 manifest = dict(line.split('=', 1) for line in Path(str(output) + '.manifest').read_text().splitlines())
                 self.assertEqual(manifest['rootfstype'], fs)
 
+    def test_protected_carrier_includes_tree_and_parity(self):
+        for fs in ('squashfs', 'erofs'):
+            with self.subTest(fs=fs), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                boot, root = self.inputs(directory, 'pro-sd', 8192, fs)
+                output = directory / 'image'
+                with self.assertRaisesRegex(ValueError, 'incomplete verity'):
+                    builder.build('pro-sd', boot, root, output, 'test', verity=True)
+                with root.open('ab') as dest:
+                    dest.write(b'x' * (3 * 4096))
+                builder.build('pro-sd', boot, root, output, 'test', verity=True)
+                with output.open('rb') as image:
+                    image.seek(-512 - 5 * 4096, 2)
+                    self.assertEqual(image.read(5 * 4096), root.read_bytes())
+                    self.assertEqual(struct.unpack_from('<H', image.read(512), 16)[0], 2)
+
     def test_unknown_root_format_is_rejected_without_output(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
