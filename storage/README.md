@@ -35,6 +35,17 @@ without moving either, using `carrier-expand.sh`. Every
 image ends with a 512-byte trailer holding its profile and SHA-256; check it
 before choosing an SD or eMMC writer.
 
+The default v1 trailer describes a plain filesystem. Use `--verity` for a
+root image that already contains its SHA-256 tree and FEC. The builder checks
+the full size against the filesystem header and slot capacity and emits a v2
+trailer. A v2 reader must preserve the entire root extent, including padding
+to 4096 bytes, all hash levels (128 digests per block) and two parity blocks
+per group of up to 253 data and hash blocks. Older v1 readers reject v2.
+
+During firstboot, init passes the full byte count from the matching boot
+descriptor as `ONEKVM_VERITY_BYTES` to `onekvm_carrier_copy_root_b`. Without
+this variable the function derives the v1 length from the filesystem header.
+
 | Profile | Trailer ID | Machine |
 | --- | --- | --- |
 | `nanokvm` | 1 | `onekvm-nanokvm` |

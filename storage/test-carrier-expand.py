@@ -229,6 +229,17 @@ class CarrierExpand(unittest.TestCase):
         self.assertEqual(Path(str(self.disk) + 'p3').read_bytes()[:4 * MIB], root[:4 * MIB])
         self.assertEqual((self.work / 'drop').read_text(), '3\n')
 
+    def test_verity_length_includes_the_trailing_tree_and_parity(self):
+        self.card()
+        self.assertEqual(self.sh('onekvm_carrier_grow_table').returncode, 0)
+        squashfs(self.work / 'root', 6 * MIB, 3 * MIB + 5)
+        root = (self.work / 'root').read_bytes()
+        self.env['ONEKVM_VERITY_BYTES'] = str(4 * MIB + 4096)
+        self.assertEqual(self.copy(root).returncode, 0)
+        self.assertEqual(Path(str(self.disk) + 'p3').read_bytes()[:5 * MIB], root[:5 * MIB])
+        self.env['ONEKVM_VERITY_BYTES'] = '0'
+        self.assertNotEqual(self.copy(root).returncode, 0)
+
     def test_root_b_needs_a_root_image_and_the_full_layout(self):
         self.card()
         squashfs(self.work / 'root', 2 * MIB, MIB)

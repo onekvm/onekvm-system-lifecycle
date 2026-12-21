@@ -25,6 +25,7 @@ TRAILER_HASH_SIZE = 32
 TRAILER_METADATA_SIZE = TRAILER_SIZE - TRAILER_HASH_SIZE
 TRAILER_MAGIC = b'ONEKVM-IMG-META\0'
 TRAILER_VERSION = 1
+VERITY_TRAILER_VERSION = 2
 
 # Keep the IDs stable: the recovery image installer uses these values without
 # Python.  The profile also captures the board family, not only SD vs eMMC.
@@ -131,7 +132,7 @@ def _fixed_ascii(value, size, field):
     return encoded + bytes(size - len(encoded))
 
 
-def make_trailer(profile, payload_size, payload_sha256, build_id, network_policy=False):
+def make_trailer(profile, payload_size, payload_sha256, build_id, network_policy=False, verity=False):
     """Return metadata followed by its full-image digest placeholder.
 
     The final digest is calculated by :func:`append_trailer` after the
@@ -155,7 +156,7 @@ def make_trailer(profile, payload_size, payload_sha256, build_id, network_policy
     metadata = bytearray(TRAILER_METADATA_SIZE)
     metadata[:16] = TRAILER_MAGIC
     struct.pack_into('<HHBBHQHH', metadata, 16,
-                     TRAILER_VERSION, TRAILER_METADATA_SIZE,
+                     VERITY_TRAILER_VERSION if verity else TRAILER_VERSION, TRAILER_METADATA_SIZE,
                      PROFILE_IDS[profile], MEDIA_IDS[profile], int(network_policy),
                      payload_size, 96, 0)
     metadata[36:68] = payload_digest
@@ -165,9 +166,9 @@ def make_trailer(profile, payload_size, payload_sha256, build_id, network_policy
     return bytes(metadata)
 
 
-def append_trailer(output, profile, payload_size, build_id, network_policy=False):
+def append_trailer(output, profile, payload_size, build_id, network_policy=False, verity=False):
     payload_sha256 = digest(output, size=payload_size)
-    metadata = make_trailer(profile, payload_size, payload_sha256, build_id, network_policy)
+    metadata = make_trailer(profile, payload_size, payload_sha256, build_id, network_policy, verity)
     with open(output, 'ab') as dest:
         dest.write(metadata)
         dest.flush()
@@ -194,7 +195,7 @@ def root_image(rootfs):
     raise ValueError('rootfs is neither SquashFS nor EROFS')
 
 
-def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False):
+def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False, verity=False):
     disk_id, boot_at, target_boot_size, target_root_at, slot_size, root_b, data_at = LAYOUTS[profile]
     boot_bytes = Path(boot).stat().st_size
     boot_size = boot_bytes // 512
@@ -223,6 +224,16 @@ def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False)
                          (root_bytes, slot_size * 512, slot_size * 512 // MIB))
     rootfstype, root_used = root_image(rootfs)
     assert 4096 <= root_used <= root_bytes
+    if verity:
+        # Version 1 readers copy only the filesystem. Reject them before
+        # they can silently discard the tree and RS(255,253) parity.
+        blocks = (root_used + 4095) // 4096
+        protected = blocks
+        while blocks > 1:
+            blocks = (blocks + 127) // 128
+            protected += blocks
+        if root_bytes != (protected + 2 * ((protected + 252) // 253)) * 4096:
+            raise ValueError('incomplete verity root image')
     root_sectors = (root_bytes + 511) // 512
     payloads = [(Path(boot), boot_at * 512, boot_length), (Path(rootfs), root_at * 512, root_bytes)]
     raw = [(Path(path), at, Path(path).stat().st_size) for path, at in raw]
@@ -265,12 +276,13 @@ def build(profile, boot, rootfs, output, build_id, raw=(), network_policy=False)
         fd = os.open(output, os.O_RDONLY)
         assert os.lseek(fd, 0, os.SEEK_DATA) >= boot_at * 512, 'vendor boot prefix was written'
         os.close(fd)
-    payload_sha256, image_sha256 = append_trailer(output, profile, image_size, build_id, network_policy)
+    payload_sha256, image_sha256 = append_trailer(output, profile, image_size, build_id, network_policy, verity)
     file_sha256 = digest(output)
     manifest = dict(build_id=build_id, media=profile, image_size=image_size,
                     file_size=image_size + TRAILER_SIZE,
                     trailer_offset=image_size, trailer_size=TRAILER_SIZE,
-                    metadata_version=TRAILER_VERSION, network_policy=int(network_policy),
+                    metadata_version=VERITY_TRAILER_VERSION if verity else TRAILER_VERSION,
+                    network_policy=int(network_policy),
                     payload_sha256=payload_sha256, image_sha256=image_sha256,
                     file_sha256=file_sha256,
                     partition_table=table, rootfstype=rootfstype, overlay='shared-upper',
@@ -306,7 +318,8 @@ if __name__ == '__main__':
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--raw', action='append', default=[],
                         help='FILE@BYTE_OFFSET (eMMC, or before the boot partition on PicoKVM SD)')
+    parser.add_argument('--verity', action='store_true', help='Copy the entire protected slot payload')
     parser.add_argument('--network-policy', action='store_true', help='Rootfs implements installer network policy v1')
     args = parser.parse_args()
     raw = [(Path(pair.rsplit('@', 1)[0]), int(pair.rsplit('@', 1)[1])) for pair in args.raw]
-    build(args.profile, args.boot, args.rootfs, args.output, args.build_id, raw, args.network_policy)
+    build(args.profile, args.boot, args.rootfs, args.output, args.build_id, raw, args.network_policy, args.verity)
